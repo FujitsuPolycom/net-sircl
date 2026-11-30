@@ -13,7 +13,9 @@ uint64_t sircl_core_sysfs_guid(const char *root, const char *name) {
   fclose(f);
   uint64_t v = 0;
   for (char *c = text; *c; ++c) {
-    int n = (*c >= '0' && *c <= '9') ? *c - '0' : (*c >= 'a' && *c <= 'f') ? *c - 'a' + 10 : -1;
+    int n = (*c >= '0' && *c <= '9') ? *c - '0'
+          : (*c >= 'a' && *c <= 'f') ? *c - 'a' + 10
+          : (*c >= 'A' && *c <= 'F') ? *c - 'A' + 10 : -1;
     if (n >= 0) v = v << 4 | (uint64_t)n;
   }
   return v;
@@ -26,12 +28,34 @@ void sircl_core_sysfs_netdev(const char *root, const char *name, char *out, size
   out[0] = '\0';
   DIR *dir = opendir(path);
   if (!dir) return;
-  for (struct dirent *e; (e = readdir(dir));)
-    if (e->d_name[0] != '.' && strlen(e->d_name) < len) {
-      memcpy(out, e->d_name, strlen(e->d_name) + 1);
-      break;
-    }
+  for (struct dirent *e; (e = readdir(dir));) {
+    if (e->d_name[0] == '.') continue;
+    size_t n = strlen(e->d_name);
+    if (n >= len) continue;
+    if (!out[0] || strcmp(e->d_name, out) < 0) memcpy(out, e->d_name, n + 1);
+  }
   closedir(dir);
+}
+
+void sircl_core_sysfs_gid_netdev(const char *root, const char *name, unsigned port,
+                                 int gid_index, char *out, size_t len) {
+  if (!out || !len) return;
+  out[0] = '\0';
+  if (gid_index >= 0) {
+    char path[256], text[128] = {0};
+    snprintf(path, sizeof path, "%s/%s/ports/%u/gid_attrs/ndevs/%d", root, name, port, gid_index);
+    FILE *f = fopen(path, "r");
+    if (f) {
+      if (fgets(text, sizeof text, f)) {
+        size_t n = strlen(text);
+        while (n && (text[n - 1] == '\n' || text[n - 1] == '\r' || text[n - 1] == ' ' || text[n - 1] == '\t'))
+          text[--n] = '\0';
+        if (n > 0 && n < len) memcpy(out, text, n + 1);
+      }
+      fclose(f);
+    }
+  }
+  if (!out[0]) sircl_core_sysfs_netdev(root, name, out, len);
 }
 
 /* The GID index of the function's RoCE v2 IPv4 address: the lowest index whose type is "RoCE v2" and whose

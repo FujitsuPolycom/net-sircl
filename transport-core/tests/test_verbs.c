@@ -35,6 +35,48 @@ int main(void) {
   for (int i = 0; i < 10000 && !(n = sircl_core_poll_cq(cq, 1, &wc)); ++i) usleep(100);
   CHECK(n == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 42);
   CHECK(!memcmp(mem, mem + 4097, 4095));
+
+  /* Granted max_inline_data reporting (sircl_core_create_rc_qp_ex). */
+  unsigned granted = 999;
+  struct ibv_qp *c = sircl_core_create_rc_qp_ex(pd, cq, 32, 64, &granted);
+  CHECK(c && granted == 16);
+  CHECK(!sircl_core_destroy_qp(c));
+  CHECK(!setenv("SIRCL_EMU_MAX_INLINE", "0", 1));
+  granted = 999;
+  c = sircl_core_create_rc_qp_ex(pd, cq, 32, 16, &granted);
+  CHECK(c && granted == 0);
+  CHECK(!sircl_core_qp_init(c, 1, IBV_ACCESS_REMOTE_WRITE));
+  peer.qpn = c->qp_num;
+  CHECK(!sircl_core_qp_rtr(c, &peer)); CHECK(!sircl_core_qp_rts(c, 14, 7));
+  uint32_t word = 0x12345678u;
+  CHECK(sircl_core_post_write(c, (uintptr_t)&word, 0, 4, (uintptr_t)mem, mr->rkey,
+                              IBV_SEND_INLINE | IBV_SEND_SIGNALED, 43) == EINVAL);
+  CHECK(!sircl_core_destroy_qp(c));
+  CHECK(!unsetenv("SIRCL_EMU_MAX_INLINE"));
+
+  /* Unsigned address-range wraparound checks in resolve_write (remote and local). */
+  struct ibv_qp *ov = sircl_core_create_rc_qp(pd, cq, 32, 16); CHECK(ov);
+  CHECK(!sircl_core_qp_init(ov, 1, IBV_ACCESS_REMOTE_WRITE));
+  peer.qpn = ov->qp_num;
+  CHECK(!sircl_core_qp_rtr(ov, &peer)); CHECK(!sircl_core_qp_rts(ov, 14, 7));
+  CHECK(!sircl_core_post_write(ov, (uintptr_t)mem, mr->lkey, 4096, UINT64_MAX - 16, mr->rkey,
+                               IBV_SEND_SIGNALED, 44));
+  n = 0;
+  for (int i = 0; i < 10000 && !(n = sircl_core_poll_cq(cq, 1, &wc)); ++i) usleep(100);
+  CHECK(n == 1 && wc.wr_id == 44 && wc.status == IBV_WC_REM_ACCESS_ERR);
+  CHECK(!sircl_core_destroy_qp(ov));
+
+  ov = sircl_core_create_rc_qp(pd, cq, 32, 16); CHECK(ov);
+  CHECK(!sircl_core_qp_init(ov, 1, IBV_ACCESS_REMOTE_WRITE));
+  peer.qpn = ov->qp_num;
+  CHECK(!sircl_core_qp_rtr(ov, &peer)); CHECK(!sircl_core_qp_rts(ov, 14, 7));
+  CHECK(!sircl_core_post_write(ov, UINT64_MAX - 16, mr->lkey, 4096, (uintptr_t)mem, mr->rkey,
+                               IBV_SEND_SIGNALED, 45));
+  n = 0;
+  for (int i = 0; i < 10000 && !(n = sircl_core_poll_cq(cq, 1, &wc)); ++i) usleep(100);
+  CHECK(n == 1 && wc.wr_id == 45 && wc.status == IBV_WC_LOC_PROT_ERR);
+  CHECK(!sircl_core_destroy_qp(ov));
+
   CHECK(!sircl_core_destroy_qp(a)); CHECK(!sircl_core_destroy_qp(b));
   CHECK(!sircl_core_destroy_cq(cq)); CHECK(!sircl_core_dereg_mr(mr));
   sccl_emu_segment_free(mem); CHECK(!sircl_core_dealloc_pd(pd)); CHECK(!sircl_core_close_device(ctx));

@@ -28,8 +28,6 @@ provenance and the historical 0.1.0 measurement hashes. The version macro and it
 test use 0.1.2; the ABI remains 1. The component version and ABI do not identify hardware-qualified source bytes.
 The following code is research-only and is not part of the plugin's transport:
 
-- `transport-core/src/fabric.c` and `include/sircl_fabric.h`: collective planner
-  from libsircl, the originating project's C collective library. The core build compiles it; the source-retention test requires both files; `fabric.c` includes the header.
 - `transport-core/src/verbs_dl.c` and `include/sircl_core/verbs_dl.c`: optional
   dynamic verbs loader. The latter includes the former, and the core build
   compiles the loader. The plugin links libibverbs directly.

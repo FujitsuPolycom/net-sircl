@@ -70,6 +70,8 @@ SIRCL_CORE_API int sircl_core_topology_route(const struct sircl_core_topology *t
                              int local, int peer, const char **functions, int *relays);
 SIRCL_CORE_API uint64_t sircl_core_sysfs_guid(const char *root, const char *device);
 SIRCL_CORE_API void sircl_core_sysfs_netdev(const char *root, const char *device, char *out, size_t len);
+SIRCL_CORE_API void sircl_core_sysfs_gid_netdev(const char *root, const char *device, unsigned port,
+                                                int gid_index, char *out, size_t len);
 SIRCL_CORE_API int sircl_core_gid_index(const char *root, const char *device, unsigned port);
 #ifdef __cplusplus
 }

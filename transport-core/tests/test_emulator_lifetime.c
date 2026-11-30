@@ -212,13 +212,50 @@ static void registration_envelope(void) {
   cleanup(&e);
 }
 
+static void *device_enum_worker(void *arg) {
+  int *stop = arg;
+  while (!__atomic_load_n(stop, __ATOMIC_ACQUIRE)) {
+    int n = 0;
+    struct ibv_device **list = ibv_get_device_list(&n);
+    assert(list && n >= 1);
+    ibv_free_device_list(list);
+  }
+  return NULL;
+}
+
+/* Regression test for P0-5: concurrent ibv_get_device_list() and active RDMA execution +
+ * ibv_modify_qp() must share one strict lock order (local -> fab_lock) and never deadlock. */
+static void lock_order_stress(void) {
+  struct endpoint e = endpoint(5);
+  connect_qp(&e, e.qp->qp_num, e.gid);
+  char error[256];
+  uint32_t *mem = sccl_emu_segment_alloc(4096, error, sizeof error); assert(mem);
+  struct ibv_mr *mr = sircl_core_reg_mr(e.pd, mem, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE); assert(mr);
+  int stop = 0;
+  pthread_t lister;
+  assert(!pthread_create(&lister, NULL, device_enum_worker, &stop));
+  for (unsigned i = 0; i < 500; ++i) {
+    mem[0] = i + 1;
+    assert(!sircl_core_post_write(e.qp, (uintptr_t)mem, mr->lkey, 4, (uintptr_t)(mem + 1), mr->rkey,
+                                  IBV_SEND_SIGNALED, i + 1));
+    completion(&e);
+    assert(mem[1] == i + 1);
+  }
+  __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+  assert(!pthread_join(lister, NULL));
+  assert(!sircl_core_dereg_mr(mr));
+  sccl_emu_segment_free(mem);
+  cleanup(&e);
+}
+
 int main(void) {
   char fabric[80]; snprintf(fabric, sizeof fabric, "/sircl-lifetime-%d", (int)getpid());
   assert(!setenv("SIRCL_EMU_FABRIC", fabric, 1));
   mapping_lifetimes();
   worker_lifetime();
   registration_envelope();
+  lock_order_stress();
   assert(!shm_unlink(fabric));
-  puts("emulator: 530 remote lifetimes, serialized retirement, 1536 registrations and 300 CQs exact");
+  puts("emulator: 530 remote lifetimes, serialized retirement, 1536 registrations, 300 CQs and lock-order stress exact");
   return 0;
 }
