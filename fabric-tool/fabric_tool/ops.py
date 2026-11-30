@@ -282,13 +282,45 @@ def lane_route_checks(outcome: Outcome, *, installed_only: bool) -> dict[int, di
     return checks
 
 
+def _lane_route_sources(outcome: Outcome, *, installed_only: bool) -> dict[int, dict[str, str]]:
+    """Expected local source IPv4 address for every lane route check."""
+    sources: dict[int, dict[str, str]] = {}
+    plan = outcome.plan
+    if plan is None:
+        return sources
+    layout = plan.layout
+    compared = {d.position for d in outcome.diffs}
+    pending = {(d.position, change.key.split("/")[0]) for d in outcome.diffs
+               for change in d.changes if change.kind == "route" and change.action in ("add", "replace")}
+    for host in plan.hosts:
+        if host.position not in compared:
+            continue
+        for route in host.routes:
+            if not (installed_only and (host.position, route.destination) in pending):
+                sources.setdefault(host.position, {})[route.destination] = route.source
+    facts = outcome.facts
+    for rank, peers in enumerate(plan.sircl.ranks):
+        origin = layout.positions[rank]
+        if origin not in compared:
+            continue
+        for peer, lanes in peers.items():
+            for lane in lanes:
+                if lane.hops == 1 and facts is not None and facts.has(layout.positions[peer]) and facts.has(origin):
+                    destination = facts.port(layout.positions[peer], lane.remote.netdev).address
+                    source = facts.port(origin, lane.local.netdev).address
+                    sources.setdefault(origin, {})[destination] = source
+    return sources
+
+
 def check_lane_routes(hosts: dict[int, HostTarget], outcome: Outcome, executor: Executor, *,
                       installed_only: bool, timeout: float = READ_TIMEOUT) -> dict[int, list[str]]:
     """Resolve every lane destination on its origin host (READ-ONLY REMOTE); problems per host."""
     checks = lane_route_checks(outcome, installed_only=installed_only)
+    expected_sources = _lane_route_sources(outcome, installed_only=installed_only)
 
     def resolve(position: int) -> list[str]:
         wanted = checks[position]
+        sources = expected_sources.get(position, {})
         result = executor(hosts[position].ssh or "", commands.route_get_script(wanted), timeout)
         answers = state_mod.parse_sections(result.stdout)
         problems = []
@@ -296,9 +328,19 @@ def check_lane_routes(hosts: dict[int, HostTarget], outcome: Outcome, executor: 
             answer = answers.get(f"route:{destination}", "").strip()
             words = answer.split()
             device = words[words.index("dev") + 1] if "dev" in words[:-1] else None
+            gateway = words[words.index("via") + 1] if "via" in words[:-1] else None
+            source = words[words.index("src") + 1] if "src" in words[:-1] else None
+            expected_src = sources.get(destination)
+            first_line = answer.splitlines()[0] if answer else "no answer"
             if device != netdev:
                 problems.append(f"ip route get {destination} uses {device or 'no device'}, the lane needs {netdev} "
-                                f"({answer.splitlines()[0] if answer else 'no answer'})")
+                                f"({first_line})")
+            elif gateway is not None:
+                problems.append(f"ip route get {destination} routes via gateway {gateway}, the lane must be on-link "
+                                f"({first_line})")
+            elif expected_src is not None and source is not None and source != expected_src:
+                problems.append(f"ip route get {destination} uses src {source}, the lane needs {expected_src} "
+                                f"({first_line})")
         return problems
 
     return {position: problems for position, problems in _parallel(sorted(checks), resolve).items() if problems}

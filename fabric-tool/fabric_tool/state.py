@@ -559,14 +559,15 @@ def _exit_status(raw: Mapping[str, str], section: str) -> int | None:
     return int(words[0]) if len(words) == 1 and words[0].isascii() and words[0].isdigit() else None
 
 
-def read_failures(raw: Mapping[str, str], bindings: model.FabricBindings) -> list[str]:
+def read_failures(raw: Mapping[str, str], bindings: model.FabricBindings, *,
+                  ingress_qdisc: Mapping[str, str | None] | None = None) -> list[str]:
     """Reads whose empty output must not be taken for a host that holds nothing.
 
     A tool the read account cannot run; a failed read of the addresses, the
-    routes or the permanent neighbours; a ``tc`` that could not be executed
-    (exit 126 or 127; any other failure of ``tc`` is how a device without an
-    ingress qdisc may answer, so it is not judged); and a ``pgrep`` that
-    failed (exit 1 only says that no process matched).
+    routes, the permanent neighbours, or ``tc -j qdisc show``; a ``tc -j filter
+    show ... ingress`` failure when an ingress qdisc is present (or exit 126/127
+    when ``tc`` could not be executed); and a ``pgrep`` that failed (exit 1
+    only says that no process matched).
     """
     found = [f"the read account cannot run {tool}: it is not on its PATH, so nothing {tool} reports was read"
              for tool in commands.READ_TOOLS if tool in raw.get("tools", "").split()]
@@ -577,11 +578,22 @@ def read_failures(raw: Mapping[str, str], bindings: model.FabricBindings) -> lis
             found.append(f"{command} " + (f"failed with exit status {status}" if status is not None
                                           else "reported no exit status") + "; its output was not read")
     for netdev in bindings.netdevs:
-        for section, command in ((f"qdisc:{netdev}", f"tc -j qdisc show dev {netdev}"),
-                                 (f"filters:{netdev}", f"tc -j filter show dev {netdev} ingress")):
-            status = _exit_status(raw, section)
-            if status in (126, 127):
-                found.append(f"{command} could not be executed (exit status {status}); its output was not read")
+        qdisc_section = f"qdisc:{netdev}"
+        qdisc_cmd = f"tc -j qdisc show dev {netdev}"
+        qdisc_status = _exit_status(raw, qdisc_section)
+        if qdisc_status in (126, 127):
+            found.append(f"{qdisc_cmd} could not be executed (exit status {qdisc_status}); its output was not read")
+        elif qdisc_status != 0:
+            found.append(f"{qdisc_cmd} " + (f"failed with exit status {qdisc_status}" if qdisc_status is not None
+                                            else "reported no exit status") + "; its output was not read")
+        filter_section = f"filters:{netdev}"
+        filter_cmd = f"tc -j filter show dev {netdev} ingress"
+        filter_status = _exit_status(raw, filter_section)
+        if filter_status in (126, 127):
+            found.append(f"{filter_cmd} could not be executed (exit status {filter_status}); its output was not read")
+        elif filter_status != 0 and (ingress_qdisc is not None and ingress_qdisc.get(netdev) is not None):
+            found.append(f"{filter_cmd} " + (f"failed with exit status {filter_status}" if filter_status is not None
+                                             else "reported no exit status") + "; its output was not read")
     status = _exit_status(raw, "markers")
     if status not in (0, 1):
         found.append("pgrep " + (f"failed with exit status {status}" if status is not None
@@ -621,7 +633,6 @@ def parse(position: int, name: str, ssh: str, *, returncode: int, stdout: str, s
     # No read prints a section header twice: a repeated one is output that imitates the script.
     problems.extend(f"the read printed the section {section!r} more than once; only the first was used"
                     for section in repeated)
-    problems.extend(read_failures(raw, bindings))
     state.hostname = raw.get("hostname", "").strip()
     state.versions = " | ".join(line.strip() for line in raw.get("versions", "").splitlines() if line.strip())
     state.links = parse_links(raw.get("links", ""), problems)
@@ -633,6 +644,7 @@ def parse(position: int, name: str, ssh: str, *, returncode: int, stdout: str, s
     for netdev in bindings.netdevs:
         state.ingress_qdisc[netdev] = parse_ingress_qdisc(raw.get(f"qdisc:{netdev}", ""), problems, netdev)
         state.filters[netdev] = parse_filters(raw.get(f"filters:{netdev}", ""), problems, netdev)
+    problems.extend(read_failures(raw, bindings, ingress_qdisc=state.ingress_qdisc))
     state.markers = parse_markers(raw.get("markers", ""))
     binary = raw.get("marker-binary", "").split()
     state.marker_binary = binary[0] if binary and len(binary[0]) == 64 else None

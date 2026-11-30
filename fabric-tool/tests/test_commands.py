@@ -40,8 +40,9 @@ def test_command_forms():
         "/var/lib/fabric-tool/logs/fabric-tool-marker-rocep1s0f0.log /usr/local/libexec/fabric-tool/fabric-tool-marker "
         "--device rocep1s0f0 --rule 192.0.2.10=0x88b5 --managed < /dev/null")
     stop, wait = commands.marker_stop(MARKER, 4100)
-    assert stop == '[ "$(cat /proc/4100/comm 2>/dev/null)" != fabric-tool-mar ] || sudo -n kill 4100'
-    assert wait.startswith("for i in $(seq 1 50)")
+    assert stop == ('! ( [ "$(stat -c %u /proc/4100 2>/dev/null)" = 0 ] && '
+                    '[ "$(cat /proc/4100/comm 2>/dev/null)" = fabric-tool-mar ] ) || sudo -n kill 4100')
+    assert wait.startswith("for i in $(seq 1 50)") and "kill -KILL 4100" in wait
     assert commands.record_remove() == "sudo -n rm -f /run/fabric-table/relay-state.json"
 
 
@@ -125,14 +126,15 @@ def test_marker_build_script_installs_owned_by_root_and_records_the_digest():
     script = commands.marker_build_script("node-0", MARKER, source)
     assert script.startswith("set -euo pipefail")
     lines = script.splitlines()
-    compile_at = lines.index('cc -O2 -Wall -Wextra "$work/mesh_marker.c" -o "$work/marker" -libverbs -lmlx5')
-    existing, make_dir, install, record, owners, digest, report = lines[compile_at + 1:]
+    compile_at = lines.index('cc -std=c11 -O2 -Wall -Wextra -Werror "$work/mesh_marker.c" -o "$work/marker" -libverbs -lmlx5')
+    existing, make_dir, install, hash_file, install_record, owners, digest, report = lines[compile_at + 1:]
     assert existing.startswith("for f in /usr/local/libexec/fabric-tool /usr/local/libexec /usr/local /usr /; "
                                'do [ -e "$f" ] || continue; case ')
     assert "refusing to install the marker" in existing
     assert make_dir == "sudo -n install -d -o root -g root -m 0755 /usr/local/libexec/fabric-tool"
     assert install == f'sudo -n install -o root -g root -m 0755 "$work/marker" {MARKER.path}'
-    assert record == f"sha256sum {MARKER.path} | sudo -n tee {MARKER.record} >/dev/null"
+    assert hash_file == f'sha256sum {MARKER.path} > "$work/marker.sha256"'
+    assert install_record == f'sudo -n install -o root -g root -m 0644 "$work/marker.sha256" {MARKER.record}'
     assert (owners, digest) == commands.marker_checks(MARKER, "install the marker")
     assert report == f"sha256sum {MARKER.path}"
     assert not any(line.startswith("install ") for line in lines)
@@ -210,3 +212,26 @@ def test_the_marker_start_leaves_no_descriptor_of_the_caller_open(tmp_path):
     elapsed = time.monotonic() - began
     assert result.stdout.decode().strip() == "started" and not result.stderr
     assert elapsed < 3, f"the caller's output stayed open for {elapsed:.1f} s"
+
+
+def test_atomic_record_write_under_bash(tmp_path):
+    import json
+    import stat
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("no bash on this host")
+    state_dir = tmp_path / "run-fabric"
+    record_path = state_dir / "relay-state.json"
+    mkdir_cmd, write_cmd = commands.record_write({"schema": commands.RECORD_SCHEMA, "qdiscs": ["enp1s0f0np0"]})
+    stubs = 'sudo() { [ "$1" = -n ] && shift; "$@"; }\ninstall() { shift; mkdir -p "${@: -1}"; }\n'
+    script = (stubs + mkdir_cmd.replace(commands.STATE_DIR, str(state_dir)) + "\n"
+              + write_cmd.replace(commands.STATE_DIR, str(state_dir)).replace(commands.RECORD_PATH, str(record_path))
+              + "\n")
+    res = subprocess.run([bash, "-euo", "pipefail", "-c", script], capture_output=True, text=True, timeout=10)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(record_path.read_text(encoding="utf-8")) == {
+        "schema": commands.RECORD_SCHEMA, "qdiscs": ["enp1s0f0np0"]
+    }
+    assert stat.S_IMODE(record_path.stat().st_mode) == 0o644
+    assert list(state_dir.iterdir()) == [record_path]

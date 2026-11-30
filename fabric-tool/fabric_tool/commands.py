@@ -383,13 +383,18 @@ def marker_start(marker: MarkerConfig, device: str,
 
 
 def marker_stop(marker: MarkerConfig, pid: int) -> tuple[str, str]:
-    """Signal one marker process (only while it still is one) and wait up to 5 s for it to exit.
+    """Signal one root-owned marker process (only while it still is one) and wait up to 5 s, escalating to SIGKILL.
 
     The marker removes its RDMA-TX rules when it exits.
     """
     pid = int(pid)
-    return (f'[ "$(cat /proc/{pid}/comm 2>/dev/null)" != {q(marker.comm)} ] || sudo -n kill {pid}',
-            f"for i in $(seq 1 50); do [ -e /proc/{pid} ] || break; sleep 0.1; done; [ ! -e /proc/{pid} ]")
+    match = (f'[ "$(stat -c %u /proc/{pid} 2>/dev/null)" = 0 ] && '
+             f'[ "$(cat /proc/{pid}/comm 2>/dev/null)" = {q(marker.comm)} ]')
+    return (f'! ( {match} ) || sudo -n kill {pid}',
+            f'for i in $(seq 1 50); do [ -e /proc/{pid} ] || break; sleep 0.1; done; '
+            f'if {match}; then sudo -n kill -KILL {pid} 2>/dev/null || true; '
+            f'for i in $(seq 1 10); do [ -e /proc/{pid} ] || break; sleep 0.1; done; fi; '
+            f'[ ! -e /proc/{pid} ] || ! ( {match} )')
 
 
 def record_text(record: Mapping[str, object]) -> str:
@@ -397,8 +402,10 @@ def record_text(record: Mapping[str, object]) -> str:
 
 
 def record_write(record: Mapping[str, object]) -> tuple[str, str]:
-    return (f"sudo -n mkdir -p {STATE_DIR}",
-            f"printf '%s\\n' {q(record_text(record))} | sudo -n tee {RECORD_PATH} >/dev/null")
+    return (f"sudo -n install -d -o root -g root -m 0755 {STATE_DIR}",
+            f"printf '%s\\n' {q(record_text(record))} | sudo -n bash -c "
+            f"'tmp=$(mktemp {STATE_DIR}/.relay-state.XXXXXX) && trap \"rm -f \\\"$tmp\\\"\" ERR && "
+            f"cat > \"$tmp\" && chmod 0644 \"$tmp\" && mv -f \"$tmp\" {RECORD_PATH}'")
 
 
 def record_remove() -> str:
@@ -428,11 +435,12 @@ def marker_build_script(hostname: str, marker: MarkerConfig, source: str) -> str
         f"cat > \"$work/mesh_marker.c\" <<'{MARKER_SOURCE_END}'",
         source.rstrip("\n"),
         MARKER_SOURCE_END,
-        "cc -O2 -Wall -Wextra \"$work/mesh_marker.c\" -o \"$work/marker\" -libverbs -lmlx5",
+        "cc -std=c11 -O2 -Wall -Wextra -Werror \"$work/mesh_marker.c\" -o \"$work/marker\" -libverbs -lmlx5",
         _owner_check(marker.checked_paths[2:], "install the marker", existing_only=True),
         f"sudo -n install -d -o root -g root -m 0755 {q(marker.directory)}",
         f"sudo -n install -o root -g root -m 0755 \"$work/marker\" {q(marker.path)}",
-        f"sha256sum {q(marker.path)} | sudo -n tee {q(marker.record)} >/dev/null",
+        f"sha256sum {q(marker.path)} > \"$work/marker.sha256\"",
+        f"sudo -n install -o root -g root -m 0644 \"$work/marker.sha256\" {q(marker.record)}",
         *marker_checks(marker, "install the marker"),
         f"sha256sum {q(marker.path)}",
     ]) + "\n"

@@ -101,6 +101,9 @@ def valid_corpus():
     yield "explicit cables in any order", explicit(4, [(2, 0, 3, 1), (0, 0, 1, 1), (1, 0, 2, 1)])
     yield "longest host name", f"hosts a {'h' * 63}\ncabling path\n"
     yield "sixteen hosts", f"hosts {' '.join(f'h{i}' for i in range(16))}\ncabling ring\n"
+    yield "sixty-four long host names on one line (>1022 bytes)", (
+        f"hosts {' '.join(f'node-longname-host-{i:02d}' for i in range(64))}\ncabling ring\n"
+    )
 
 
 def invalid_corpus():
@@ -134,7 +137,15 @@ def invalid_corpus():
     yield "budget with a sign", "hosts a b\ncabling path\nrelay_budget +65536\n"
     yield "budget in hexadecimal", "hosts a b\ncabling path\nrelay_budget 0x10000\n"
     yield "budget of zero", "hosts a b\ncabling path\nrelay_budget 0\n"
+    yield "budget below minimum", "hosts a b\ncabling path\nrelay_budget 65535\n"
+    yield "budget above maximum", "hosts a b\ncabling path\nrelay_budget 393217\n"
+    yield "budget huge overflow", "hosts a b\ncabling path\nrelay_budget 999999999999\n"
     yield "budget with two words", "hosts a b\ncabling path\nrelay_budget 65536 65536\n"
+    yield "overwritten invalid port0", "hosts a b\ncabling path\nport0 bad/name ok\nport0 mlx5_0 mlx5_1\n"
+    yield "host name with slash", "hosts a bad/host\ncabling path\n"
+    yield "host name with semicolon", "hosts a bad;host\ncabling path\n"
+    yield "host name with dollar", "hosts a $bad\ncabling path\n"
+    yield "host name leading dash", "hosts a -bad\ncabling path\n"
     yield "words after the header key", "hosts a b\ncabling path\nnet-sircl-topology 2\n"
     yield "host name too long", f"hosts a {'h' * 64}\ncabling path\n"
     yield "too many hosts", f"hosts {' '.join(f'h{i}' for i in range(65))}\ncabling ring\n"

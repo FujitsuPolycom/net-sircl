@@ -138,3 +138,57 @@ def test_removal_keeps_inputs_until_the_manager_job_is_idle(tmp_path, monkeypatc
     boot.remove(execute=True)
     assert len(observations) == 3
     assert not any(path.exists() for path in files)
+
+
+def test_install_package_stages_only_python_and_marker_with_explicit_modes(tmp_path):
+    import os
+    import stat
+    from pathlib import Path
+    import pytest
+    from fabric_tool.model import FabricError
+
+    source = tmp_path / "src"
+    (source / "fabric_tool" / "__pycache__").mkdir(parents=True)
+    (source / "tests").mkdir()
+    (source / "build").mkdir()
+    (source / "fabric_tool" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "fabric_tool" / "cli.py").write_text("# cli\n", encoding="utf-8")
+    (source / "fabric_tool" / "__pycache__" / "cli.cpython-312.pyc").write_bytes(b"pyc")
+    (source / "tests" / "test_secret.py").write_text("# test\n", encoding="utf-8")
+    (source / "build" / "junk.o").write_bytes(b"obj")
+    (source / "mesh_marker.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
+    os.chmod(source / "fabric_tool" / "cli.py", 0o666)
+    os.chmod(source / "mesh_marker.c", 0o777)
+
+    fake_root = tmp_path / "root"
+    target, wrapper = boot.install_package(source, root=str(fake_root))
+    assert (target / "fabric_tool" / "cli.py").is_file()
+    assert (target / "mesh_marker.c").is_file()
+    assert not (target / "tests").exists()
+    assert not (target / "build").exists()
+    assert not (target / "fabric_tool" / "__pycache__").exists()
+    assert stat.S_IMODE((target / "fabric_tool" / "cli.py").stat().st_mode) == 0o644
+    assert stat.S_IMODE((target / "mesh_marker.c").stat().st_mode) == 0o644
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+    assert stat.S_IMODE((target / "fabric_tool").stat().st_mode) == 0o755
+    assert stat.S_IMODE(wrapper.stat().st_mode) == 0o755
+
+    # Symlink refusal on atomic write
+    unit_dir = fake_root / "etc/systemd/system"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    victim = tmp_path / "victim"
+    victim.write_text("untouched", encoding="utf-8")
+    (unit_dir / boot.UNIT_NAME).symlink_to(victim)
+    spec = boot.plan("topology", "facts", topology_text="hosts a b\n", facts_text="{}")
+    with pytest.raises(FabricError, match="symbolic link"):
+        boot.install(spec, root=str(fake_root), execute=False)
+    assert victim.read_text(encoding="utf-8") == "untouched"
+
+
+def test_tool_path_validation_refuses_shared_and_relative_paths():
+    import pytest
+    from fabric_tool.model import FabricError
+
+    for bad in ("/tmp/evil", "/var/tmp/evil", "/dev/shm/evil", "relative/tool", "/usr/../tmp/evil", "//usr/bin/tool"):
+        with pytest.raises(FabricError, match="tool path"):
+            boot.RestoreInvocation(tool=bad)

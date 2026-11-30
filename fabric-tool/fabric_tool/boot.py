@@ -15,12 +15,18 @@ its own immediate apply failed, so that failure is retried.
 from __future__ import annotations
 
 import dataclasses
+import os
+import posixpath
+import secrets
 import shutil
+import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
 from . import commands, model
+from .model import FabricError
 
 UNIT_NAME = "fabric-table.service"
 RECOVERY_SERVICE = "fabric-table-reconcile.service"
@@ -33,6 +39,131 @@ BIN_PATH = "/usr/local/bin/fabric-tool"
 DEFAULT_TOOL = BIN_PATH
 
 
+def validate_tool_path(tool: str) -> str:
+    """Apply the same normalized, non-shared-writable path policy to ``--tool`` as to markers."""
+    if not commands._PATH.fullmatch(tool) or "/../" in f"{tool}/":
+        raise FabricError(f"tool path {tool!r} must be an absolute path of letters, digits and _./+-")
+    if tool != posixpath.normpath(tool) or tool.startswith("//"):
+        raise FabricError(f"tool path {tool!r} must be a normalized absolute path")
+    for directory in commands.SHARED_WRITABLE_DIRS:
+        if tool == directory or tool.startswith(directory + "/"):
+            raise FabricError(f"tool path {tool!r} is under {directory}, which every local user can "
+                              "write; the boot unit runs as root, so --tool must be a root-owned "
+                              f"location such as the default {DEFAULT_TOOL}")
+    return tool
+
+
+def check_root_owned_path(path: str, *, existing_only: bool = False) -> None:
+    """Verify ``path`` and every parent directory up to ``/`` are root-owned and not group/other writable."""
+    checked: list[str] = []
+    current = posixpath.normpath(path)
+    while current != "/":
+        checked.append(current)
+        current = posixpath.dirname(current)
+    checked.append("/")
+    for entry in checked:
+        try:
+            info = os.lstat(entry)
+        except FileNotFoundError:
+            if existing_only:
+                continue
+            raise FabricError(f"refusing to install boot unit: {entry} must exist, be owned by root "
+                              "and not be writable by group or others") from None
+        if stat.S_ISLNK(info.st_mode):
+            raise FabricError(f"refusing to install boot unit: {entry} must not be a symbolic link")
+        if info.st_uid != 0 or (info.st_mode & 0o022):
+            raise FabricError(f"refusing to install boot unit: {entry} must be owned by root "
+                              "and not be writable by group or others")
+
+
+def _atomic_write(path: Path, content: str, *, mode: int = 0o644) -> None:
+    """Write ``content`` to ``path`` atomically with ``O_NOFOLLOW``, explicit mode and ``root:root``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise FabricError(f"refusing to write {path}: target is a symbolic link")
+    tmp = path.parent / f".{path.name}.tmp.{secrets.token_hex(8)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp), flags, mode)
+    try:
+        data = content.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fchmod(fd, mode)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(str(tmp), str(path))
+
+
+def install_package(source: Path, *, root: str = "/") -> tuple[Path, Path]:
+    """Stage only ``fabric_tool/*.py`` and ``mesh_marker.c`` into ``LIB_DIR`` atomically with 0755/0644 and root:root."""
+    target = Path(root) / LIB_DIR.lstrip("/")
+    wrapper = Path(root) / BIN_PATH.lstrip("/")
+    pkg_src = source / "fabric_tool"
+    marker_src = source / "mesh_marker.c"
+    if not pkg_src.is_dir() or not marker_src.is_file() or marker_src.is_symlink():
+        raise FabricError(f"cannot install fabric-tool from {source}: missing fabric_tool/ package or mesh_marker.c")
+    if root == "/":
+        check_root_owned_path(LIB_DIR, existing_only=True)
+        check_root_owned_path(BIN_PATH, existing_only=True)
+    if target.is_symlink():
+        raise FabricError(f"refusing to install to {target}: target is a symbolic link")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if target.resolve() != source.resolve():
+        staging = Path(tempfile.mkdtemp(prefix=".fabric-tool.stage.", dir=str(target.parent)))
+        backup: Path | None = None
+        try:
+            os.chmod(staging, 0o755)
+            pkg_dst = staging / "fabric_tool"
+            pkg_dst.mkdir(mode=0o755)
+            os.chmod(pkg_dst, 0o755)
+            py_files = sorted(p for p in pkg_src.iterdir()
+                              if p.suffix == ".py" and p.is_file() and not p.is_symlink())
+            if not py_files:
+                raise FabricError(f"cannot install fabric-tool from {source}: no Python modules in {pkg_src}")
+            for py_file in py_files:
+                dst = pkg_dst / py_file.name
+                _atomic_write(dst, py_file.read_text(encoding="utf-8"), mode=0o644)
+            _atomic_write(staging / "mesh_marker.c", marker_src.read_text(encoding="utf-8"), mode=0o644)
+            for optional in ("README.md", "VERSION", "LICENSE", "NOTICE"):
+                opt_src = source / optional
+                if opt_src.is_file() and not opt_src.is_symlink():
+                    _atomic_write(staging / optional, opt_src.read_text(encoding="utf-8"), mode=0o644)
+            if is_root:
+                os.chown(staging, 0, 0)
+                os.chown(pkg_dst, 0, 0)
+            if target.exists():
+                backup = target.parent / f".fabric-tool.old.{secrets.token_hex(8)}"
+                os.replace(str(target), str(backup))
+            try:
+                os.replace(str(staging), str(target))
+            except BaseException:
+                if backup is not None and backup.exists() and not target.exists():
+                    os.replace(str(backup), str(target))
+                raise
+            if backup is not None and backup.exists():
+                shutil.rmtree(backup)
+        except BaseException:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
+    _atomic_write(wrapper, wrapper_text(), mode=0o755)
+    return target, wrapper
+
+
 @dataclasses.dataclass(frozen=True)
 class RestoreInvocation:
     """Behavior persisted by the boot unit and used by immediate restoration."""
@@ -42,6 +173,10 @@ class RestoreInvocation:
     max_relays: int = model.DEFAULT_MAX_RELAYS
     host: str | None = None
     skip_hostname_check: bool = False
+
+    def __post_init__(self) -> None:
+        validate_tool_path(self.tool)
+        commands.MarkerConfig(self.marker)
 
     def argv(self) -> tuple[str, ...]:
         args = (self.tool, "apply", "--boot", "--execute", "--topology", TOPOLOGY_INPUT,
@@ -135,12 +270,11 @@ def plan(topology_path: str, facts_path: str, tool: str = DEFAULT_TOOL, *,
 
 
 def install(spec: BootPlan, *, root: str = "/", execute: bool) -> list[str]:
-    """Write the unit and inputs; with ``root`` (tests) under that directory, else enable the unit."""
+    """Write the unit and inputs atomically; with ``root`` (tests) under that directory, else enable the unit."""
     written = []
     for destination, content in spec.files:
         path = Path(root) / destination.lstrip("/")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        _atomic_write(path, content, mode=0o644)
         written.append(str(path))
     if root != "/":
         return written
@@ -202,12 +336,11 @@ def _rmdir_if_empty(directory: Path) -> None:
 
 
 def copy_inputs(topology_path: str, facts_path: str, *, root: str = "/") -> list[str]:
-    """Copy validated inputs to ``/etc/fabric-table/`` (used by ``install-boot`` before the unit runs)."""
+    """Copy validated inputs to ``/etc/fabric-table/`` atomically (used by ``install-boot`` before the unit runs)."""
     written = []
     for source, destination in ((topology_path, TOPOLOGY_INPUT), (facts_path, FACTS_INPUT)):
         target = Path(root) / destination.lstrip("/")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
+        _atomic_write(target, Path(source).read_text(encoding="utf-8"), mode=0o644)
         written.append(str(target))
     return written
 

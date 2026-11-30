@@ -44,12 +44,15 @@ from . import model
 from .model import Cable, Fabric, FabricError, Layout, Role
 
 DEFAULT_BUDGET = 393216          # 75 % of a ConnectX-7 hairpin queue of 512 KiB
+MIN_BUDGET = 65536
+MAX_BUDGET = 393216
 DEFAULT_FUNCTIONS = ("rocep1s0f0", "roceP2p1s0f0", "rocep1s0f1", "roceP2p1s0f1")
 DEFAULT_NETDEVS = ("enp1s0f0np0", "enP2p1s0f0np0", "enp1s0f1np1", "enP2p1s0f1np1")
 CABLING_KINDS = ("ring", "path", "explicit")
 MAX_HOSTS = 64                   # the plugin's position limit
 MAX_HOST_NAME_BYTES = 63         # the plugin stores a host name in 64 bytes
 _DECIMAL = re.compile(r"[0-9]+")
+_HOSTNAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -221,12 +224,20 @@ def parse(text: str, *, path: str = "<topology>") -> Topology:
         elif key in ("port0", "port1"):
             if len(rest) not in (1, 2):
                 raise FabricError(f"{path}:{lineno}: {key} requires one or two device identifiers")
+            for identifier in rest:
+                try:
+                    model.device_name(identifier)
+                except FabricError:
+                    raise FabricError(f"{path}:{lineno}: invalid device identifier {identifier}") from None
             port = int(key[-1])
             port_functions[port] = list(rest)
         elif key == "relay_budget":
-            if len(rest) != 1 or not _DECIMAL.fullmatch(rest[0]) or int(rest[0]) == 0:
-                raise FabricError(f"{path}:{lineno}: relay_budget is a positive byte count")
-            budget = int(rest[0])
+            if len(rest) != 1 or not _DECIMAL.fullmatch(rest[0]):
+                raise FabricError(f"{path}:{lineno}: relay_budget is a positive byte count in {MIN_BUDGET}..{MAX_BUDGET}")
+            value = int(rest[0])
+            if not MIN_BUDGET <= value <= MAX_BUDGET:
+                raise FabricError(f"{path}:{lineno}: relay_budget is a positive byte count in {MIN_BUDGET}..{MAX_BUDGET}")
+            budget = value
         elif key == "net-sircl-topology":
             if rest:
                 raise FabricError(f"{path}:{lineno}: unknown words after net-sircl-topology")
@@ -239,6 +250,8 @@ def parse(text: str, *, path: str = "<topology>") -> Topology:
     for name in hosts:
         if len(name.encode("utf-8")) > MAX_HOST_NAME_BYTES:
             raise FabricError(f"{path}: host name {name!r} is longer than {MAX_HOST_NAME_BYTES} bytes")
+        if not _HOSTNAME.fullmatch(name):
+            raise FabricError(f"{path}: invalid host name {name!r}")
     if len(set(hosts)) != len(hosts):
         raise FabricError(f"{path}: `hosts` names a host twice")
     if cabling not in CABLING_KINDS:

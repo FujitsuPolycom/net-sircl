@@ -131,7 +131,7 @@ def test_a_record_of_the_old_file_name_layout_converges_in_one_apply():
     assert not outcome.blocked and outcome.host_changes == 0
     for host_diff in outcome.diffs:
         assert [(c.kind, c.action) for c in host_diff.pending] == [("record", "write")]
-        line = next(line for line in host_diff.commands if "tee " + commands.RECORD_PATH in line)
+        line = next(line for line in host_diff.commands if commands.RECORD_PATH in line and "mv -f" in line)
         states[host_diff.position].record = json.loads(shlex.split(line)[2])
     assert not evaluate(topo, states, bound, "up").pending
 
@@ -254,11 +254,17 @@ def test_a_failed_read_is_a_problem_that_blocks_the_host(sections, expected):
 @pytest.mark.parametrize("sections", [
     {},
     {"exit_markers": "0", "markers": f"4100 {MARKER.path} --device rocep1s0f0 --rule 192.0.2.10=0x88b5 --managed"},
-    {f"exit_qdisc_{NETDEVS[0]}": "1", f"exit_filters_{NETDEVS[0]}": "2"},   # tc's own failures are not judged
-    {f"exit_qdisc_{NETDEVS[0]}": "255"},
+    {f"exit_filters_{NETDEVS[0]}": "2"},   # filter show may fail only when there is no ingress qdisc
 ])
 def test_reads_that_legitimately_find_nothing_are_not_problems(sections):
     assert parsed(**sections).parse_problems == []
+
+
+def test_tc_qdisc_failure_and_filter_failure_with_ingress_qdisc_are_problems():
+    qdisc_err = parsed(**{f"exit_qdisc_{NETDEVS[0]}": "1"})
+    assert any(f"tc -j qdisc show dev {NETDEVS[0]} failed with exit status 1" in p for p in qdisc_err.parse_problems)
+    filter_err = parsed(**{f"qdisc_{NETDEVS[0]}": '[{"kind":"ingress"}]', f"exit_filters_{NETDEVS[0]}": "2"})
+    assert any(f"tc -j filter show dev {NETDEVS[0]} ingress failed with exit status 2" in p for p in filter_err.parse_problems)
 
 
 @pytest.mark.parametrize("command", ["remove", "verify", "apply"])
@@ -314,8 +320,9 @@ def test_the_read_script_under_bash_reports_failed_reads(stub, expected):
         assert any(text in problem for problem in host.parse_problems), host.parse_problems
 
 
-def test_the_read_script_under_bash_does_not_judge_other_tc_failures():
-    assert run_read_script("tc() { return 2; }\n").parse_problems == []
+def test_the_read_script_under_bash_propagates_tc_qdisc_failures():
+    problems = run_read_script("tc() { return 2; }\n").parse_problems
+    assert any("tc -j qdisc show dev" in p and "failed with exit status 2" in p for p in problems)
 
 
 # -- 5. restore keeps marker processes the plan does not name ------------------------------------------
@@ -421,7 +428,8 @@ def boot_install(environment, tmp_path, monkeypatch):  # noqa: F811
     facts.write_text(json.dumps(_document()))
     calls = []
     monkeypatch.setattr(cli.subprocess, "run", lambda argv, **kwargs: calls.append((argv, kwargs)))
-    monkeypatch.setattr(cli.shutil, "copytree", lambda *args, **kwargs: None)
+    monkeypatch.setattr(boot, "install_package", lambda source, root="/": (Path(boot.LIB_DIR), Path(boot.BIN_PATH)))
+    monkeypatch.setattr(boot, "check_root_owned_path", lambda path, existing_only=False: None)
     monkeypatch.setattr(boot, "install", lambda spec, root, execute: [])
     monkeypatch.setattr(boot, "stop_reconciliation", lambda: None)
     monkeypatch.setattr(boot, "LIB_DIR", str(Path(cli.__file__).resolve().parents[1]))
@@ -490,7 +498,7 @@ def test_remove_boot_twice_does_not_disable_units_that_are_gone(tmp_path, monkey
 
 def record_writes(lines):
     return [(index, json.loads(shlex.split(line)[2])) for index, line in enumerate(lines)
-            if "tee " + commands.RECORD_PATH in line]
+            if commands.RECORD_PATH in line and "mv -f" in line]
 
 
 def test_a_failed_apply_keeps_the_ownership_of_the_qdiscs_it_added():
@@ -504,7 +512,7 @@ def test_a_failed_apply_keeps_the_ownership_of_the_qdiscs_it_added():
     assert len(adds) == 4 and len(writes) == 1
     assert writes[0][0] < min(adds), "the record must be written before the first qdisc is added"
     assert writes[0][1]["qdiscs"] == sorted(host.filter_netdevs)
-    assert first.commands[writes[0][0] - 1].startswith("sudo -n mkdir -p ")
+    assert first.commands[writes[0][0] - 1].startswith("sudo -n install -d ")
     assert first.commands[1] == commands.guard(host.name)
     # The script stopped after the qdiscs: the rerun still owns them, and so does a removal.
     stopped = state.HostState(1, host.name, "", True, hostname=host.name, record=writes[0][1])
@@ -550,7 +558,7 @@ def test_a_recorded_qdisc_outside_the_bindings_is_noted_not_a_crash():
     for mode in ("up", "down"):
         result = evaluate(topo, states, bound, mode).diffs[0]
         assert any("ingress qdisc on fabric0" in note for note in result.notes)
-        assert not any("fabric0" in line and "qdisc" in line and "tee" not in line for line in result.commands)
+        assert not any("fabric0" in line and "qdisc" in line and commands.RECORD_PATH not in line for line in result.commands)
 
 
 def test_remove_without_facts_refuses_hosts_with_other_interface_names(tmp_path, monkeypatch, capsys):
