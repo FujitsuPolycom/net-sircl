@@ -31,7 +31,7 @@ def test_plans_keep_their_bindings_after_other_configurations_are_resolved():
     assert customized.bindings != ordinary.bindings
 
 
-@pytest.mark.parametrize('operation', ['apply', 'verify'])
+@pytest.mark.parametrize('operation', ['apply', 'verify', 'status', 'install-marker'])
 def test_custom_facts_are_bound_before_the_first_host_read(tmp_path, monkeypatch, operation):
     path = tmp_path / 'ring.topology'
     path.write_text(RING4)
@@ -58,7 +58,7 @@ def test_boot_preserves_preexisting_qdisc_ownership():
     for device in host.filter_netdevs:
         observed.ingress_qdisc[device] = 'ingress'
     restored = diff.compare_boot(observed, host, built, layout_name=topo.group.name, marker=marker, adopt=False)
-    record_line = next(line for line in restored.commands if 'tee ' + commands.RECORD_PATH in line)
+    record_line = next(line for line in restored.commands if commands.RECORD_PATH in line and "mv -f" in line)
     observed.record = json.loads(shlex.split(record_line)[2])
     assert observed.record['qdiscs'] == []
     removed = diff.compare_down(observed, group=topo.group.label, marker=marker, adopt=False)

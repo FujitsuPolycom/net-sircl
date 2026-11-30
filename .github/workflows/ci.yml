@@ -28,12 +28,32 @@ jobs:
         run: make package
       - name: Build and test extracted source archive
         run: |
-          mkdir "$RUNNER_TEMP/net-sircl-source"
-          tar -xzf dist/net-sircl-0.1.3.tar.gz -C "$RUNNER_TEMP/net-sircl-source"
-          python3 scripts/check_release_safety.py --tree "$RUNNER_TEMP/net-sircl-source"
-          make -C "$RUNNER_TEMP/net-sircl-source" -j2 all emu
-          make -C "$RUNNER_TEMP/net-sircl-source" check
+          VERSION="$(cat net-sircl/VERSION)"
+          tar -xzf "dist/net-sircl-${VERSION}.tar.gz" -C "$RUNNER_TEMP"
+          SRC="$RUNNER_TEMP/net-sircl-${VERSION}"
+          test -x "$SRC/fabric-tool/fabric-tool"
+          python3 scripts/check_release_safety.py --tree "$SRC"
+          make -C "$SRC" -j2 all emu
+          make -C "$SRC" check
       - name: Check installed fabric entry point
         run: |
           make install DESTDIR="$RUNNER_TEMP/net-sircl-stage" PREFIX=/opt/net-sircl
+          test -x "$RUNNER_TEMP/net-sircl-stage/opt/net-sircl/libexec/fabric-tool/fabric-tool-marker"
           "$RUNNER_TEMP/net-sircl-stage/opt/net-sircl/bin/fabric-tool" --topology examples/path4.topology --json
+  sanitizers:
+    name: ASan + UBSan (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential python3 python3-pytest libibverbs-dev
+      - name: Run transport-core checks with ASan + UBSan
+        run: |
+          make -C transport-core clean check CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
+      - name: Run net-sircl checks with ASan + UBSan
+        run: |
+          NET_SIRCL_TEST_EXTRA_CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' make -C net-sircl check
+      - name: Build fabric-tool marker with ASan + UBSan
+        run: |
+          make -C fabric-tool clean all CFLAGS='-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer'

@@ -82,7 +82,10 @@ enum { WR_DATA = 1, WR_FINAL = 2, WR_CTS = 3 };
 
 static ncclDebugLogger_t logger;
 #define LOG(level, ...) \
-  do { if (logger) logger(level, NCCL_NET, __FILE__, __LINE__, __VA_ARGS__); } while (0)
+  do { \
+    ncclDebugLogger_t log_fn_ = __atomic_load_n(&logger, __ATOMIC_ACQUIRE); \
+    if (log_fn_) log_fn_(level, NCCL_NET, __FILE__, __LINE__, __VA_ARGS__); \
+  } while (0)
 #define WARN(...) LOG(NCCL_LOG_WARN, __VA_ARGS__)
 #define INFO(...) LOG(NCCL_LOG_INFO, __VA_ARGS__)
 
@@ -131,9 +134,16 @@ struct window {
   ncclResult_t error;
 };
 
+struct sircl_ctx {
+  struct sircl_ctx *next;
+};
+
 static struct {
   pthread_mutex_t lock;
   int refs;
+  int initialized;
+  int active_comms;
+  struct sircl_ctx *ctxs;
   int ndevs;
   struct dev devs[NET_SIRCL_MAX_DEVS];
   int position;
@@ -184,6 +194,7 @@ struct comm {
   struct profile_comm *profile;
   struct ibv_cq *cq;
   struct ibv_qp *qp;
+  unsigned max_inline;
   struct net_sircl_ctrl *ctrl;
   struct ibv_mr *ctrl_mr;
   uint64_t rctrl_addr;
@@ -206,9 +217,11 @@ struct comm {
 
 #include "net_sircl_profile.h"
 
+#define LISTEN_PENDING_MAX 32
 struct listen_comm {
   int fd, dev;
-  struct pending *accepting;
+  int naccepting;
+  struct pending *accepting[LISTEN_PENDING_MAX];
 };
 
 /* A connection in progress, on either side. */
@@ -216,11 +229,11 @@ struct pending {
   int fd, state, dev;
   struct comm *c;
   struct net_sircl_meta mine, theirs;
-  size_t got, ready_got;
+  size_t got, sent, ready_got, ready_sent;
   uint8_t ready;
   int64_t deadline_ms;
 };
-enum { P_CONNECTING = 0, P_WAIT_META, P_WAIT_READY };
+enum { P_CONNECTING = 0, P_SEND_META, P_WAIT_META, P_SEND_READY, P_WAIT_READY };
 
 static int64_t now_ms(void) {
   struct timespec t;
@@ -372,7 +385,7 @@ static ncclResult_t open_devices(void) {
     snprintf(path, sizeof path, "/sys/class/infiniband/%s/device", name);
     if (realpath(path, real)) d->pci_path = strdup(real);
     d->guid = sircl_core_sysfs_guid("/sys/class/infiniband", name);
-    sircl_core_sysfs_netdev("/sys/class/infiniband", name, d->netdev, sizeof d->netdev);
+    sircl_core_sysfs_gid_netdev("/sys/class/infiniband", name, d->port, d->gid_index, d->netdev, sizeof d->netdev);
 #endif
     if (sircl_core_query_gid(ctx, d->port, d->gid_index, &d->gid)) {
       WARN("net-sircl: %s has no GID at index %d", name, d->gid_index);
@@ -395,16 +408,55 @@ static ncclResult_t open_devices(void) {
   return ncclSuccess;
 }
 
+static void windows_recover_drained_locked(void);
+
+static void teardown_global_locked(void) {
+  for (int d = 0; d < g.ndevs; ++d) {
+    if (g.devs[d].pd && sircl_core_dealloc_pd(g.devs[d].pd))
+      WARN("net-sircl: deallocating PD on %s failed during finalize", g.devs[d].name);
+    if (g.devs[d].ctx && sircl_core_close_device(g.devs[d].ctx))
+      WARN("net-sircl: closing device %s failed during finalize", g.devs[d].name);
+    free(g.devs[d].pci_path);
+    g.devs[d].pd = NULL;
+    g.devs[d].ctx = NULL;
+    g.devs[d].pci_path = NULL;
+  }
+  if (profile_is_enabled()) { profile_flush(); profile_reset(); }
+  g.ndevs = 0;
+  for (int i = 0; i < g.nwindows; ++i) pthread_mutex_destroy(&g.windows[i].lock);
+  for (int d = 0; d < NET_SIRCL_MAX_DEVS; ++d) pthread_mutex_destroy(&g.relay_windows[d].lock);
+  if (g.owner_fd >= 0) close(g.owner_fd);
+  g.owner_fd = -1;
+  g.nwindows = 0;
+  g.initialized = 0;
+}
+
+static void active_comm_enter(void) {
+  pthread_mutex_lock(&g.lock);
+  g.active_comms++;
+  pthread_mutex_unlock(&g.lock);
+}
+
+static void active_comm_leave(void) {
+  pthread_mutex_lock(&g.lock);
+  if (g.active_comms > 0 && --g.active_comms == 0 && g.refs == 0 && g.initialized)
+    teardown_global_locked();
+  pthread_mutex_unlock(&g.lock);
+}
+
 /* NCCL owns communicator geometry. Its net ABI cannot set a collective channel cap;
  * changing process environment here would also affect unrelated communicators. */
 static ncclResult_t sircl_init(void **ctx, uint64_t commId, ncclNetCommConfig_v12_t *config,
                                ncclDebugLogger_t logFunction, ncclProfilerCallback_t profFunction) {
   (void)commId; (void)config; (void)profFunction;
-  logger = logFunction;
+  if (!ctx) return ncclInvalidArgument;
+  *ctx = NULL;
+  struct sircl_ctx *handle = calloc(1, sizeof *handle);
+  if (!handle) return ncclSystemError;
   pthread_mutex_lock(&g.lock);
+  if (logFunction) __atomic_store_n(&logger, logFunction, __ATOMIC_RELEASE);
   ncclResult_t r = ncclSuccess;
-  if (g.refs++ == 0) {
-    profile_init();
+  if (!g.initialized) {
     /* Defaults follow NVIDIA NCCL v2.32.3-1, src/transport/net_ib/connect.cc (see NOTICE).
      * Plugin settings are independent of NCCL_IB_*; all peers use this local QP policy.
      * Every setting is validated before a device is opened: a malformed value fails initialization
@@ -454,6 +506,13 @@ static ncclResult_t sircl_init(void **ctx, uint64_t commId, ncclNetCommConfig_v1
       if (r == ncclSuccess && claim_host()) r = ncclSystemError;
     }
     if (r == ncclSuccess) {
+      profile_init();
+      g.initialized = 1;
+      double ib_ms = 0.004096 * (double)(UINT64_C(1) << g.ib_timeout) * (double)(g.ib_retry_cnt + 1);
+      if (ib_ms > (double)g.request_timeout_ms)
+        WARN("net-sircl: NET_SIRCL_IB_TIMEOUT=%d with retry=%d (~%.0f ms) exceeds "
+             "NET_SIRCL_REQUEST_TIMEOUT_MS=%d ms; request timeout may trip first",
+             g.ib_timeout, g.ib_retry_cnt, ib_ms, g.request_timeout_ms);
       INFO("net-sircl: directional relay budget %d, hosts %d, model %s", g.relay_budget,
            g.nhosts, g.route_derived ? "routes" : "aggregate");
       for (int d = 0; d < g.ndevs; ++d)
@@ -476,31 +535,45 @@ static ncclResult_t sircl_init(void **ctx, uint64_t commId, ncclNetCommConfig_v1
       if (g.owner_fd >= 0) close(g.owner_fd);
       g.owner_fd = -1;
       for (int d = 0; d < NET_SIRCL_MAX_DEVS; ++d) pthread_mutex_destroy(&g.relay_windows[d].lock);
+      profile_reset();
     }
 init_done:
-    if (r != ncclSuccess) g.refs = 0;
+    ;
+  } else {
+    /* Fresh communicator initialization: recover any drained windows whose previous comms all closed. */
+    windows_recover_drained_locked();
+  }
+  if (r == ncclSuccess) {
+    handle->next = g.ctxs;
+    g.ctxs = handle;
+    g.refs++;
+    *ctx = handle;
+  } else {
+    free(handle);
   }
   pthread_mutex_unlock(&g.lock);
-  if (r == ncclSuccess) *ctx = &g;
   return r;
 }
 
 static ncclResult_t sircl_finalize(void *ctx) {
-  (void)ctx;
+  if (!ctx) return ncclInvalidArgument;
   pthread_mutex_lock(&g.lock);
+  struct sircl_ctx **link = &g.ctxs;
+  while (*link && *link != ctx) link = &(*link)->next;
+  if (!*link) {
+    pthread_mutex_unlock(&g.lock);
+    WARN("net-sircl: finalize called with unknown or already finalized context");
+    return ncclInvalidArgument;
+  }
+  struct sircl_ctx *found = *link;
+  *link = found->next;
+  free(found);
   if (g.refs > 0 && --g.refs == 0) {
-    for (int d = 0; d < g.ndevs; ++d) {
-      sircl_core_dealloc_pd(g.devs[d].pd);
-      sircl_core_close_device(g.devs[d].ctx);
-      free(g.devs[d].pci_path);
+    if (g.active_comms == 0) {
+      teardown_global_locked();
+    } else {
+      WARN("net-sircl: finalize called with %d active comm/listener(s); deferring resource teardown", g.active_comms);
     }
-    if (profile_enabled) { profile_flush(); profile_reset(); }
-    g.ndevs = 0;
-    for (int i = 0; i < g.nwindows; ++i) pthread_mutex_destroy(&g.windows[i].lock);
-    for (int d = 0; d < NET_SIRCL_MAX_DEVS; ++d) pthread_mutex_destroy(&g.relay_windows[d].lock);
-    if (g.owner_fd >= 0) close(g.owner_fd);
-    g.owner_fd = -1;
-    g.nwindows = 0;
   }
   pthread_mutex_unlock(&g.lock);
   return ncclSuccess;
@@ -565,6 +638,13 @@ static ncclResult_t sircl_reg_mr(void *comm, void *data, size_t size, int type, 
   void *target = data;
 #endif
   m->ib = target ? sircl_core_reg_mr(g.devs[c->dev].pd, target, size, access) : NULL;
+#ifndef NET_SIRCL_STANDIN
+  if (!m->ib && target && (access & IBV_ACCESS_RELAXED_ORDERING) &&
+      (errno == EOPNOTSUPP || errno == EINVAL || errno == ENOTSUP)) {
+    access &= ~IBV_ACCESS_RELAXED_ORDERING;
+    m->ib = sircl_core_reg_mr(g.devs[c->dev].pd, target, size, access);
+  }
+#endif
   if (!m->ib) {
     WARN("net-sircl: registering %zu bytes: %s", size, strerror(errno));
     shared_free(m->shadow);
@@ -595,17 +675,28 @@ static ncclResult_t sircl_dereg_mr(void *comm, void *mhandle) {
   return ncclSuccess;
 }
 
-/* The NIC's address for `p` inside registration `m` (the shadow's under the stand-in). */
-static uint64_t nic_addr(const struct mr *m, const void *p) {
-  if (!m) return (uint64_t)(uintptr_t)p;
-  size_t off = (size_t)((const uint8_t *)p - m->base);
-  return (uint64_t)(uintptr_t)((m->shadow ? m->shadow : m->base) + off);
+/* The NIC's address for `p` inside registration `m` (the shadow's under the stand-in),
+ * verifying that [p, p + size) lies within [m->base, m->base + m->size). */
+static int nic_addr_checked(const struct mr *m, const void *p, size_t size, uint64_t *out) {
+  if (!m) {
+    *out = (uint64_t)(uintptr_t)p;
+    return 1;
+  }
+  uintptr_t ptr = (uintptr_t)p, base = (uintptr_t)m->base;
+  if (ptr < base || ptr - base > m->size || size > m->size - (ptr - base)) {
+    WARN("net-sircl: buffer range (%p, %zu bytes) lies outside registration (%p, %zu bytes)",
+         p, size, (const void *)m->base, m->size);
+    return 0;
+  }
+  size_t off = (size_t)(ptr - base);
+  *out = (uint64_t)(uintptr_t)((m->shadow ? m->shadow : m->base) + off);
+  return 1;
 }
 
 /* -- data path -- */
 static int post_write(struct comm *c, uint64_t laddr, uint32_t lkey, uint32_t len, uint64_t raddr, uint32_t rkey,
                       int inline_data, int signaled, uint64_t wr_id) {
-  if (profile_enabled)
+  if (profile_is_enabled())
     return profile_post(c, laddr, lkey, len, raddr, rkey,
                         (signaled ? IBV_SEND_SIGNALED : 0) | (inline_data ? IBV_SEND_INLINE : 0), wr_id);
   return sircl_core_post_write(c->qp, laddr, lkey, len, raddr, rkey,
@@ -617,7 +708,7 @@ static ncclResult_t send_progress(struct comm *c, struct req *q) {
   while (q->posted < q->total) {
     uint32_t left = q->total - q->posted;
     uint32_t piece = !c->win ? left : c->data_out < DATA_WR_LIMIT ? chunk_bytes(c, left) : 0;
-    if (profile_enabled) profile_wait(c, q, !piece);
+    if (profile_is_enabled()) profile_wait(c, q, !piece);
     if (!piece) return ncclSuccess;
     uint64_t charge = write_charge(c, piece);
     uint64_t ack = ack_charge(c, piece);
@@ -636,14 +727,29 @@ static ncclResult_t send_progress(struct comm *c, struct req *q) {
     uint64_t charge = c->win && c->win->relay ? 2 * write_charge(c, 4) : 0;
     uint64_t ack = 2 * ack_charge(c, 4);
     int blocked = !admission_reserve(c, charge, ack);
-    if (profile_enabled) profile_wait(c, q, blocked);
+    if (profile_is_enabled()) profile_wait(c, q, blocked);
     if (blocked) return c->win->error;
     uint32_t size = q->total, seq = q->seq + 1;
     uint64_t base = c->rctrl_addr;
-    if (post_write(c, (uint64_t)(uintptr_t)&size, 0, 4, base + offsetof(struct net_sircl_ctrl, done_size) + 4 * q->slot,
-                   c->rctrl_rkey, 1, 0, 0) ||
-        post_write(c, (uint64_t)(uintptr_t)&seq, 0, 4, base + offsetof(struct net_sircl_ctrl, done_seq) + 4 * q->slot,
-                   c->rctrl_rkey, 1, 1, WR_ACK_ID(WR_FINAL, charge, q->slot, ack))) {
+    int use_inline = c->max_inline >= 4;
+    uint64_t size_src, seq_src;
+    uint32_t ctrl_lkey;
+    if (use_inline) {
+      size_src = (uint64_t)(uintptr_t)&size;
+      seq_src = (uint64_t)(uintptr_t)&seq;
+      ctrl_lkey = 0;
+    } else {
+      /* Provider did not grant 4-byte inline writes: stage outgoing completion words in our registered ctrl block. */
+      c->ctrl->done_size[q->slot] = size;
+      c->ctrl->done_seq[q->slot] = seq;
+      size_src = (uint64_t)(uintptr_t)&c->ctrl->done_size[q->slot];
+      seq_src = (uint64_t)(uintptr_t)&c->ctrl->done_seq[q->slot];
+      ctrl_lkey = c->ctrl_mr->lkey;
+    }
+    if (post_write(c, size_src, ctrl_lkey, 4, base + offsetof(struct net_sircl_ctrl, done_size) + 4 * q->slot,
+                   c->rctrl_rkey, use_inline, 0, 0) ||
+        post_write(c, seq_src, ctrl_lkey, 4, base + offsetof(struct net_sircl_ctrl, done_seq) + 4 * q->slot,
+                   c->rctrl_rkey, use_inline, 1, WR_ACK_ID(WR_FINAL, charge, q->slot, ack))) {
       if (c->win) c->win->error = ncclSystemError; /* a partial pair cannot return credit */
       WARN("net-sircl: posting a completion word: %s", strerror(errno));
       return ncclSystemError;
@@ -721,6 +827,8 @@ static ncclResult_t isend_locked(void *sendComm, void *data, size_t size, int ta
     return ncclInternalError;
   }
   struct mr *m = mhandle;
+  uint64_t laddr = 0;
+  if (!nic_addr_checked(m, data, size, &laddr)) return ncclInvalidArgument;
   memset(q, 0, sizeof *q);
   q->started_ms = now_ms();
   q->used = q->is_send = 1;
@@ -728,7 +836,7 @@ static ncclResult_t isend_locked(void *sendComm, void *data, size_t size, int ta
   q->seq = c->seq++;
   q->slot = slot;
   q->total = (uint32_t)size;
-  q->laddr = nic_addr(m, data);
+  q->laddr = laddr;
   q->lkey = m ? m->ib->lkey : 0;
   q->raddr = e.addr;
   q->rkey = e.rkey;
@@ -743,8 +851,10 @@ static ncclResult_t poll_cq(struct comm *c);
 
 static ncclResult_t sircl_isend(void *sendComm, void *data, size_t size, int tag, void *mhandle,
                                   void *phandle, void **request) {
+  if (!request) return ncclInvalidArgument;
   *request = NULL;
   struct comm *c = sendComm;
+  if (!c) return ncclInvalidArgument;
   if (c->win) pthread_mutex_lock(&c->win->lock);
   /* Submission retries must make progress even before NCCL owns a request
    * to test. No CUDA operation or stream wait participates in credit return. */
@@ -764,10 +874,21 @@ static ncclResult_t recv_progress(struct comm *c, struct req *q) {
   struct net_sircl_cts *e = &c->ctrl->cts[q->slot];
   uint32_t seq = q->seq + 1;
   uint64_t base = c->rctrl_addr;
+  int use_inline = c->max_inline >= 4;
+  uint64_t seq_src;
+  uint32_t seq_lkey;
+  if (use_inline) {
+    seq_src = (uint64_t)(uintptr_t)&seq;
+    seq_lkey = 0;
+  } else {
+    c->ctrl->cts_seq[q->slot] = seq;
+    seq_src = (uint64_t)(uintptr_t)&c->ctrl->cts_seq[q->slot];
+    seq_lkey = c->ctrl_mr->lkey;
+  }
   if (post_write(c, (uint64_t)(uintptr_t)e, c->ctrl_mr->lkey, sizeof *e,
                  base + offsetof(struct net_sircl_ctrl, cts) + sizeof *e * q->slot, c->rctrl_rkey, 0, 0, 0) ||
-      post_write(c, (uint64_t)(uintptr_t)&seq, 0, 4, base + offsetof(struct net_sircl_ctrl, cts_seq) + 4 * q->slot,
-                 c->rctrl_rkey, 1, 1, WR_ACK_ID(WR_CTS, charge, q->slot, ack))) {
+      post_write(c, seq_src, seq_lkey, 4, base + offsetof(struct net_sircl_ctrl, cts_seq) + 4 * q->slot,
+                 c->rctrl_rkey, use_inline, 1, WR_ACK_ID(WR_CTS, charge, q->slot, ack))) {
     if (c->win) c->win->error = ncclSystemError;
     WARN("net-sircl: posting a clear-to-send entry: %s", strerror(errno));
     return ncclSystemError;
@@ -785,14 +906,21 @@ static ncclResult_t irecv_locked(void *recvComm, int n, void **data, size_t *siz
     WARN("net-sircl: grouped receives (%d) are not offered (maxRecvs 1)", n);
     return ncclInternalError;
   }
+  if (!c || !data || !sizes || !tags) return ncclInvalidArgument;
+  if (sizes[0] > MAX_NET_BYTES) {
+    WARN("net-sircl: receive size %zu exceeds maximum %u", sizes[0], MAX_NET_BYTES);
+    return ncclInvalidArgument;
+  }
   uint32_t slot = c->seq % NET_SIRCL_SLOTS;
   struct req *q = &c->reqs[slot];
   if (q->used) return ncclSuccess;
   struct mr *m = mhandles ? mhandles[0] : NULL;
+  uint64_t raddr = 0;
+  if (!nic_addr_checked(m, data[0], sizes[0], &raddr)) return ncclInvalidArgument;
   struct net_sircl_cts *e = &c->ctrl->cts[slot];
-  e->addr = nic_addr(m, data[0]);
+  e->addr = raddr;
   e->rkey = m ? m->ib->rkey : 0;
-  e->size = sizes[0] > MAX_NET_BYTES ? MAX_NET_BYTES : (uint32_t)sizes[0];
+  e->size = (uint32_t)sizes[0];
   e->tag = (uint32_t)tags[0];
   memset(q, 0, sizeof *q);
   q->started_ms = now_ms();
@@ -834,7 +962,7 @@ static ncclResult_t sircl_iflush(void *recvComm, int n, void **data, int *sizes,
 static ncclResult_t drain(struct comm *c) {
   struct ibv_wc wc[32];
   int n;
-  if ((n = profile_enabled ? profile_poll(c, wc) : sircl_core_poll_cq(c->cq, 32, wc)) > 0) {
+  if ((n = profile_is_enabled() ? profile_poll(c, wc) : sircl_core_poll_cq(c->cq, 32, wc)) > 0) {
     for (int i = 0; i < n; ++i) {
       if (wc[i].status != IBV_WC_SUCCESS) {
         WARN("net-sircl: completion error %d (%s) on %s toward position %d%s", (int)wc[i].status,
@@ -842,6 +970,8 @@ static ncclResult_t drain(struct comm *c) {
              wc[i].status == IBV_WC_RETRY_EXC_ERR
                ? "; ACK retry budget exhausted: raise NET_SIRCL_IB_TIMEOUT (maximum 31); check peer and path health"
                : "");
+        c->error = ncclRemoteError;
+        comm_hang_up(c);
         if (c->win) c->win->error = ncclRemoteError;
         return ncclRemoteError;
       }
@@ -849,7 +979,7 @@ static ncclResult_t drain(struct comm *c) {
       int kind = (int)(id >> 56);
       uint32_t slot = (uint32_t)(id & 0xff);
       admission_complete(c, id);
-      if (profile_enabled) profile_complete(c, id);
+      if (profile_is_enabled()) profile_complete(c, id);
       if (kind == WR_DATA && c->data_out) c->data_out--;
       if (kind == WR_FINAL && slot < NET_SIRCL_SLOTS) c->reqs[slot].done = 1;
       if (kind == WR_CTS && slot < NET_SIRCL_SLOTS) c->reqs[slot].cts_done = 1;
@@ -912,9 +1042,11 @@ static ncclResult_t sircl_close_recv(void *recvComm) {
 static ncclResult_t sircl_close_listen(void *listenComm) {
   struct listen_comm *l = listenComm;
   if (!l) return ncclSuccess;
-  pending_drop(l->accepting);
+  for (int i = 0; i < l->naccepting; ++i) pending_drop(l->accepting[i]);
+  l->naccepting = 0;
   close(l->fd);
   free(l);
+  active_comm_leave();
   return ncclSuccess;
 }
 
@@ -923,12 +1055,18 @@ static ncclResult_t sircl_set_net_attr(void *ctx, ncclNetAttr_v12_t *attr) {
   return ncclSuccess;
 }
 
+#ifdef NET_SIRCL_STANDIN
+__attribute__((visibility("default")))
+#endif
 void net_sircl_stats(void *send_comm, uint64_t *max_inflight, uint64_t *chunks) {
   struct comm *c = send_comm;
   *max_inflight = c->win ? __atomic_load_n(&c->win->max_inflight, __ATOMIC_RELAXED) : 0;
   *chunks = c->chunks;
 }
 
+#ifdef NET_SIRCL_STANDIN
+__attribute__((visibility("default")))
+#endif
 int net_sircl_comm_device(void *comm, char *name, size_t len) {
   struct comm *c = comm;
   snprintf(name, len, "%s", g.devs[c->dev].name);

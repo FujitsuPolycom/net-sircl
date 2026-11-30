@@ -14,6 +14,8 @@ CC ?= cc
 PYTHON ?= python3
 PREFIX ?= /usr/local
 CFLAGS ?= -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread
+VISIBILITY_FLAGS := -fvisibility=hidden
+HARDEN_LDFLAGS := -Wl,-z,relro,-z,now
 STANDIN := tests/standin
 # The bundled core beside this directory comes first: a directory that merely happens to be called
 # transport-core next to the checkout must not be compiled in instead. CORE=<path> selects another.
@@ -24,14 +26,16 @@ CPPFLAGS += -I$(CORE)/include -include .core-build/core_identity.h
 
 all: libnccl-net-sircl.so
 
-libnccl-net-sircl.so: net_sircl.c net_sircl.h net_sircl_profile.h $(wildcard nccl/*.h) VERSION $(CORE_SOURCES) $(CORE_HEADERS)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared -DNET_SIRCL_RELEASE='"$(VERSION)"' -I. net_sircl.c $(CORE_SOURCES) -o $@ -libverbs
+libnccl-net-sircl.so: net_sircl.c net_sircl.h net_sircl.map net_sircl_profile.h $(wildcard nccl/*.h) VERSION $(CORE_SOURCES) $(CORE_HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(VISIBILITY_FLAGS) -fPIC -shared -DNET_SIRCL_RELEASE='"$(VERSION)"' -I. net_sircl.c $(CORE_SOURCES) \
+	  -Wl,-soname,libnccl-net-sircl.so -Wl,--version-script=net_sircl.map $(HARDEN_LDFLAGS) -o $@ -libverbs
 
 emu: libnccl-net-sircl-emu.so
 
 libnccl-net-sircl-emu.so: net_sircl.c net_sircl.h net_sircl_profile.h $(wildcard nccl/*.h) $(STANDIN)/shm_verbs.c VERSION $(CORE_SOURCES) $(CORE_HEADERS) $(CORE)/src/shm_verbs.c $(CORE)/src/shm_memory.c $(CORE)/src/shm_memory.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared -DNET_SIRCL_RELEASE='"$(VERSION)"' -DNET_SIRCL_STANDIN -I. \
-	  -I$(STANDIN)/fake_verbs -I$(STANDIN) net_sircl.c $(STANDIN)/shm_verbs.c $(CORE_SOURCES) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(VISIBILITY_FLAGS) -fPIC -shared -DNET_SIRCL_RELEASE='"$(VERSION)"' -DNET_SIRCL_STANDIN -I. \
+	  -I$(STANDIN)/fake_verbs -I$(STANDIN) net_sircl.c $(STANDIN)/shm_verbs.c $(CORE_SOURCES) \
+	  -Wl,-soname,libnccl-net-sircl-emu.so $(HARDEN_LDFLAGS) -o $@
 
 check:
 	@test -n "$(CORE)" || { echo "transport-core is required beside net-sircl"; exit 1; }
@@ -49,7 +53,7 @@ install: libnccl-net-sircl.so
 	install -D -m 0644 nccl/LICENSE.txt $(DESTDIR)$(PREFIX)/share/doc/net-sircl/NCCL-LICENSE.txt
 
 clean:
-	rm -f libnccl-net-sircl.so libnccl-net-sircl-emu.so
+	rm -rf libnccl-net-sircl.so libnccl-net-sircl-emu.so .core-build
 
 .PHONY: all emu check install clean
 

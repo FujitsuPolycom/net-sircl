@@ -9,7 +9,15 @@ static void *compat_ctx;
 
 static ncclResult_t compat_init(int version, ncclDebugLogger_t log, ncclProfilerCallback_t prof) {
   pthread_mutex_lock(&compat_lock);
-  ncclResult_t r = compat_ctx ? ncclSuccess : sircl_init(&compat_ctx, 0, NULL, log, prof);
+  ncclResult_t r = ncclSuccess;
+  if (compat_ctx) {
+    if (log) __atomic_store_n(&logger, log, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g.lock);
+    windows_recover_drained_locked();
+    pthread_mutex_unlock(&g.lock);
+  } else {
+    r = sircl_init(&compat_ctx, 0, NULL, log, prof);
+  }
   if (r == ncclSuccess && log)
     log(NCCL_LOG_INFO, NCCL_INIT, __FILE__, __LINE__, "net-sircl %s: ext-net v%d", NET_SIRCL_RELEASE, version);
   pthread_mutex_unlock(&compat_lock);
@@ -17,7 +25,11 @@ static ncclResult_t compat_init(int version, ncclDebugLogger_t log, ncclProfiler
 }
 
 __attribute__((destructor)) static void compat_finalize(void) {
-  if (compat_ctx) sircl_finalize(compat_ctx);
+  pthread_mutex_lock(&compat_lock);
+  void *c = compat_ctx;
+  compat_ctx = NULL;
+  pthread_mutex_unlock(&compat_lock);
+  if (c) sircl_finalize(c);
 }
 
 #define COMPAT_INIT(V) \

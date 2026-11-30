@@ -13,15 +13,17 @@
  * on the tag. The rules stay installed until SIGINT/SIGTERM (--managed) or
  * for --run-seconds; process exit removes them.
  *
- * Build: cc -O2 -Wall -Wextra mesh_marker.c -o ring8-mesh-marker -libverbs -lmlx5
+ * Build: cc -std=c11 -O2 -Wall -Wextra -Werror mesh_marker.c -o fabric-tool-marker -libverbs -lmlx5
  */
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <infiniband/mlx5_api.h>
 #include <infiniband/mlx5dv.h>
 #include <infiniband/verbs.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -195,17 +197,35 @@ static struct ibv_context *open_context(const char *name)
     return context;
 }
 
-static int wait_for_stop(const struct options *options)
+static void print_json_string(FILE *stream, const char *text)
+{
+    fputc('"', stream);
+    for (const unsigned char *p = (const unsigned char *)text; *p != '\0'; ++p) {
+        if (*p < 0x20U || *p == '"' || *p == '\\') {
+            fprintf(stream, "\\u%04x", (unsigned int)*p);
+        } else {
+            fputc(*p, stream);
+        }
+    }
+    fputc('"', stream);
+}
+
+static int wait_for_stop(struct ibv_context *context, const struct options *options)
 {
     struct timespec deadline;
+    int flags = fcntl(context->async_fd, F_GETFL, 0);
 
+    if (flags < 0 || fcntl(context->async_fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        return -1;
+    }
     if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
         return -1;
     }
     deadline.tv_sec += (time_t)options->run_seconds;
     while (!stop_requested) {
-        const struct timespec interval = {0, STOP_POLL_NANOSECONDS};
+        struct pollfd pfd;
         struct timespec now;
+        int ready;
 
         if (!options->managed) {
             if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
@@ -216,8 +236,33 @@ static int wait_for_stop(const struct options *options)
                 return 0;
             }
         }
-        if (nanosleep(&interval, NULL) != 0 && errno != EINTR) {
+        pfd.fd = context->async_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        ready = poll(&pfd, 1, (int)(STOP_POLL_NANOSECONDS / 1000000L));
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             return -1;
+        }
+        if (ready > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP))) {
+            struct ibv_async_event event;
+
+            while (ibv_get_async_event(context, &event) == 0) {
+                enum ibv_event_type event_type = event.event_type;
+
+                ibv_ack_async_event(&event);
+                if (event_type == IBV_EVENT_DEVICE_FATAL || event_type == IBV_EVENT_PORT_ERR) {
+                    fprintf(stderr, "RDMA async event %d (%s) on %s; exiting for reconciliation\n",
+                            (int)event_type, ibv_event_type_str(event_type), options->device_name);
+                    errno = EIO;
+                    return -1;
+                }
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                return -1;
+            }
         }
     }
     return 0;
@@ -277,12 +322,14 @@ int main(int argc, char **argv)
         struct mlx5dv_flow_action_attr action = {0};
         const uint16_t ipv4_ethertype = htons(0x0800U);
         uint32_t words[2];
+        uint64_t action_word;
 
         words[0] = htonl((MLX5_MODIFICATION_TYPE_SET << 28) |
                          ((uint32_t)MLX5_MODIFICATION_FIELD_OUTER_ETHERTYPE << 16) | 16U);
         words[1] = htonl((uint32_t)rule->ethertype);
+        memcpy(&action_word, words, sizeof(words));
         rule->action = mlx5dv_create_flow_action_modify_header(
-            context, sizeof(words), (uint64_t *)(void *)words, MLX5DV_FLOW_TABLE_TYPE_RDMA_TX);
+            context, sizeof(action_word), &action_word, MLX5DV_FLOW_TABLE_TYPE_RDMA_TX);
         if (rule->action == NULL) {
             fprintf(stderr, "RDMA-TX EtherType rewrite action creation failed: %s\n",
                     strerror(errno));
@@ -301,7 +348,9 @@ int main(int argc, char **argv)
         }
         installed++;
     }
-    printf("{\"device\":\"%s\",\"rules\":[", options.device_name);
+    fputs("{\"device\":", stdout);
+    print_json_string(stdout, options.device_name);
+    fputs(",\"rules\":[", stdout);
     for (int i = 0; i < options.rule_count; ++i) {
         printf("%s{\"dst\":\"%s\",\"ethertype\":\"0x%04x\"}", i ? "," : "",
                inet_ntoa(options.rules[i].address), options.rules[i].ethertype);
@@ -309,7 +358,7 @@ int main(int argc, char **argv)
     printf("],\"installed\":%d,\"managed\":%s,\"run_seconds\":%u}\n", installed,
            options.managed ? "true" : "false", options.run_seconds);
     fflush(stdout);
-    if (wait_for_stop(&options) != 0) {
+    if (wait_for_stop(context, &options) != 0) {
         fprintf(stderr, "wait failed: %s\n", strerror(errno));
         goto cleanup;
     }

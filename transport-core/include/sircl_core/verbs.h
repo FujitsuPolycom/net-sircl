@@ -49,8 +49,9 @@ static inline struct ibv_mr *sircl_core_reg_mr(struct ibv_pd *pd, void *p, size_
 static inline struct ibv_cq *sircl_core_create_cq(struct ibv_context *ctx, int depth) {
   return ibv_create_cq(ctx, depth, NULL, NULL, 0);
 }
-static inline struct ibv_qp *sircl_core_create_rc_qp(struct ibv_pd *pd, struct ibv_cq *cq,
-                                                    unsigned depth, unsigned inline_bytes) {
+static inline struct ibv_qp *sircl_core_create_rc_qp_ex(struct ibv_pd *pd, struct ibv_cq *cq,
+                                                        unsigned depth, unsigned inline_bytes,
+                                                        unsigned *granted_inline) {
   struct ibv_qp_init_attr attr;
   memset(&attr, 0, sizeof attr);
   attr.send_cq = attr.recv_cq = cq;
@@ -59,7 +60,13 @@ static inline struct ibv_qp *sircl_core_create_rc_qp(struct ibv_pd *pd, struct i
   attr.cap.max_recv_wr = 1;
   attr.cap.max_send_sge = attr.cap.max_recv_sge = 1;
   attr.cap.max_inline_data = inline_bytes;
-  return ibv_create_qp(pd, &attr);
+  struct ibv_qp *qp = ibv_create_qp(pd, &attr);
+  if (qp && granted_inline) *granted_inline = attr.cap.max_inline_data;
+  return qp;
+}
+static inline struct ibv_qp *sircl_core_create_rc_qp(struct ibv_pd *pd, struct ibv_cq *cq,
+                                                    unsigned depth, unsigned inline_bytes) {
+  return sircl_core_create_rc_qp_ex(pd, cq, depth, inline_bytes, NULL);
 }
 static inline int sircl_core_qp_init(struct ibv_qp *qp, unsigned port, int access) {
   struct ibv_qp_attr a;

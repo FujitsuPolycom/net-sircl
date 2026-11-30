@@ -18,6 +18,20 @@ int main(int argc, char **argv) {
   assert(sircl_dereg_mr(c, registration) == ncclSystemError);
   assert(mr->ib && mr->shadow && mr->size == sizeof data);
   assert(!unsetenv("SIRCL_EMU_FAIL_DEREG"));
+
+  /* P1-2: oversized irecv fails closed (ncclInvalidArgument) and out-of-bounds buffer is rejected. */
+  void *buf_ptr = data, *req = (void *)1;
+  size_t huge = (size_t)MAX_NET_BYTES + 1;
+  int tag = 0;
+  assert(sircl_irecv(c, 1, &buf_ptr, &huge, &tag, &registration, NULL, &req) == ncclInvalidArgument && !req);
+  size_t too_wide = sizeof data + 1;
+  assert(sircl_irecv(c, 1, &buf_ptr, &too_wide, &tag, &registration, NULL, &req) == ncclInvalidArgument && !req);
+  unsigned char outside[4] = {0};
+  void *bad_ptr = outside;
+  size_t one = 1;
+  assert(sircl_irecv(c, 1, &bad_ptr, &one, &tag, &registration, NULL, &req) == ncclInvalidArgument && !req);
+  assert(sircl_isend(NULL, data, 1, 0, NULL, NULL, &req) == ncclInvalidArgument && !req);
+
   assert(sircl_dereg_mr(c, registration) == ncclSuccess);
 
   struct req *q = &c->reqs[0];

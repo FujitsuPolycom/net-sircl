@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import socket
 import subprocess
 import sys
@@ -241,7 +240,9 @@ def _command_status(args: argparse.Namespace, topology: topology_mod.Topology,
                     executor: ops.Executor) -> int:
     hosts = _resolve_hosts(topology, args)
     marker = commands.MarkerConfig(args.marker)
-    states = ops.gather(hosts, sorted(hosts), executor, marker, bindings=topology.bindings)
+    file_facts = _file_facts(args, topology)
+    bindings = file_facts.bindings if file_facts else topology.bindings
+    states = ops.gather(hosts, sorted(hosts), executor, marker, bindings=bindings)
     print(report.render_show(states, marker))
     return 0 if all(state.reachable for state in states.values()) else 1
 
@@ -250,7 +251,9 @@ def _command_marker(args: argparse.Namespace, topology: topology_mod.Topology,
                     executor: ops.Executor) -> int:
     hosts = _resolve_hosts(topology, args)
     marker = commands.MarkerConfig(args.marker)
-    states = ops.gather(hosts, sorted(hosts), executor, marker, bindings=topology.bindings)
+    file_facts = _file_facts(args, topology)
+    bindings = file_facts.bindings if file_facts else topology.bindings
+    states = ops.gather(hosts, sorted(hosts), executor, marker, bindings=bindings)
     print(_marker_status(states, marker))
     # A missing executable, or one without the digest its install recorded, is (re)built.
     targets = [p for p in sorted(hosts) if states[p].reachable
@@ -339,14 +342,9 @@ def _command_install_boot(args: argparse.Namespace, topology: topology_mod.Topol
         if Path(f"/etc/systemd/system/{boot.RECOVERY_TIMER}").exists():
             boot.stop_reconciliation()
         source = Path(__file__).resolve().parents[1]
-        target = Path(boot.LIB_DIR)
-        if target.resolve() != source.resolve():
-            shutil.copytree(source, target, dirs_exist_ok=True)
-            print(f"copied {source} to {target}")
-        wrapper = Path(boot.BIN_PATH)
-        wrapper.write_text(boot.wrapper_text(), encoding="utf-8")
-        wrapper.chmod(0o755)
-        print(f"wrote {wrapper}")
+        target, wrapper = boot.install_package(source, root=args.root)
+        boot.check_root_owned_path(args.tool, existing_only=False)
+        print(f"installed package to {target} and wrote {wrapper}")
     boot.install(spec, root=args.root, execute=True)
     print(f"enabled {boot.UNIT_NAME} and {boot.RECOVERY_TIMER}")
     # The units are installed: the timer runs whatever the apply below returns, so a failed check is retried.
@@ -424,8 +422,9 @@ def _parser() -> argparse.ArgumentParser:
                                           "--execute)")):
         sub = commands_parser.add_parser(name, help=text)
         common(sub)
-        if name in ("apply", "verify", "remove"):
+        if name in ("apply", "verify", "remove", "status", "install-marker"):
             plan_facts(sub)
+        if name in ("apply", "verify", "remove"):
             relay_options(sub)
             sub.add_argument("--verbose", action="store_true", help="also list unchanged objects")
         if name in ("apply", "remove"):

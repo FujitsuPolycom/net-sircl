@@ -5,7 +5,7 @@ BUILD ?= build
 CFLAGS ?= -O2 -g
 CFLAGS += -std=c11 -fPIC -Wall -Wextra -Werror -pthread
 CPPFLAGS += -Iinclude -include $(BUILD)/core_identity.h
-SOURCES = core topology sysfs fabric
+SOURCES = core topology sysfs
 OBJECTS = $(addprefix $(BUILD)/,$(addsuffix .o,$(SOURCES)))
 all: $(BUILD)/libsircl-core.a $(BUILD)/verbs_dl.o
 $(BUILD):

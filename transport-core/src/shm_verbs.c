@@ -184,6 +184,7 @@ typedef struct {
   int shared;    /* index in F->qp */
   int device;    /* index in F->dev */
   int errored;
+  uint32_t max_inline;
   uint32_t generation;
   uint32_t dest_qp_num;
   sv_wr *queue;
@@ -191,6 +192,9 @@ typedef struct {
   uint64_t posted, executed, completed; /* diagnostics: writes posted, executed, completions delivered */
 } sv_lqp;
 
+/* Strict lock ordering across this translation unit:
+ *   executor_lock -> local -> fab_lock() (F->lock).
+ * Never acquire `local` while holding `fab_lock()`, and never acquire `executor_lock` inside the worker. */
 static pthread_mutex_t local = PTHREAD_MUTEX_INITIALIZER;
 static sv_cq cqs[SV_LOCAL_CQS];
 static sv_lqp *qps[SV_LOCAL_QPS];
@@ -360,7 +364,8 @@ static enum ibv_wc_status resolve_write(const sv_lqp *q, const sv_wr *w, char *s
     snprintf(reason, reason_len, "the region of rkey 0x%x is not remote-writable", w->rkey);
     return IBV_WC_REM_ACCESS_ERR;
   }
-  if (w->remote_addr < target->addr || w->remote_addr + w->length > target->addr + target->length) {
+  if (w->remote_addr < target->addr || w->remote_addr - target->addr > target->length ||
+      w->length > target->length - (w->remote_addr - target->addr)) {
     snprintf(reason, reason_len, "%u bytes at 0x%llx lie outside the region of rkey 0x%x (0x%llx, %llu bytes)",
              w->length, (unsigned long long)w->remote_addr, w->rkey, (unsigned long long)target->addr,
              (unsigned long long)target->length);
@@ -375,7 +380,8 @@ static enum ibv_wc_status resolve_write(const sv_lqp *q, const sv_wr *w, char *s
   for (int i = 0; i < SV_MAX_MRS; ++i) {
     const sv_mr *m = &F->mr[i];
     if (m->used && m->pid == (int)getpid() && m->device == q->device && m->lkey == w->lkey &&
-        w->local_addr >= m->addr && w->local_addr + w->length <= m->addr + m->length) {
+        w->local_addr >= m->addr && w->local_addr - m->addr <= m->length &&
+        w->length <= m->length - (w->local_addr - m->addr)) {
       *source = (const void *)(uintptr_t)w->local_addr;
       return IBV_WC_SUCCESS;
     }
@@ -555,8 +561,8 @@ struct ibv_device **ibv_get_device_list(int *num_devices) {
     return NULL;
   }
   int n = 0;
-  fab_lock();
   pthread_mutex_lock(&local);
+  fab_lock();
   for (int i = 0; i < SV_MAX_DEVICES; ++i) {
     if (F->dev[i].used && F->dev[i].pid == (int)getpid()) {
       snprintf(devices[i].name, sizeof devices[i].name, "%s", F->dev[i].name);
@@ -564,8 +570,8 @@ struct ibv_device **ibv_get_device_list(int *num_devices) {
       list[n++] = &devices[i];
     }
   }
-  pthread_mutex_unlock(&local);
   fab_unlock();
+  pthread_mutex_unlock(&local);
   if (num_devices) *num_devices = n;
   return list;
 }
@@ -776,6 +782,15 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *attr) {
     errno = ENOMEM;
     return NULL;
   }
+  uint32_t max_inline = SV_INLINE;
+  const char *inline_env = getenv("SIRCL_EMU_MAX_INLINE");
+  if (inline_env && *inline_env) {
+    char *end = NULL;
+    unsigned long v = strtoul(inline_env, &end, 10);
+    if (!*end && v <= SV_INLINE) max_inline = (uint32_t)v;
+  }
+  q->max_inline = attr->cap.max_inline_data < max_inline ? attr->cap.max_inline_data : max_inline;
+  attr->cap.max_inline_data = q->max_inline;
   q->shared = shared;
   q->generation = ++generations;
   q->qp.context = pd->context;
@@ -867,7 +882,7 @@ int ibv_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr 
     int rc = 0;
     if (q->qp.state != IBV_QPS_RTS || w->opcode != IBV_WR_RDMA_WRITE || w->num_sge != 1)
       rc = EINVAL;
-    else if ((w->send_flags & IBV_SEND_INLINE) && w->sg_list[0].length > SV_INLINE)
+    else if ((w->send_flags & IBV_SEND_INLINE) && w->sg_list[0].length > q->max_inline)
       rc = EINVAL;
     else if (q->count == q->capacity)
       rc = ENOMEM;

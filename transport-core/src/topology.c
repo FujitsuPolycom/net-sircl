@@ -52,6 +52,22 @@ static int function_name(const char *text) {
   return 1;
 }
 
+/* A host name as fabric-tool's guard accepts it: ASCII letters, digits and `_.-`, starting with an
+ * ASCII letter or digit, at most 63 bytes. */
+static int host_name(const char *text) {
+  size_t n = strlen(text);
+  if (!n || n >= FIELD) return 0;
+  for (size_t i = 0; i < n; ++i) {
+    char ch = text[i];
+    int alnum = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+    if (!alnum && (i == 0 || (ch != '_' && ch != '.' && ch != '-'))) return 0;
+  }
+  return 1;
+}
+
+#define RELAY_BUDGET_MIN 65536u
+#define RELAY_BUDGET_MAX 393216u
+
 /* Parse a topology file (net_sircl.h "Topology file"). 0 on success; `err` says why not. */
 int sircl_core_topology_parse(const char *path, struct sircl_core_topology *t, char *err, size_t len) {
   memset(t, 0, sizeof *t);
@@ -59,22 +75,15 @@ int sircl_core_topology_parse(const char *path, struct sircl_core_topology *t, c
   snprintf(t->fn[0][1], FIELD, "roceP2p1s0f0");
   snprintf(t->fn[1][0], FIELD, "rocep1s0f1");
   snprintf(t->fn[1][1], FIELD, "roceP2p1s0f1");
-  t->budget = 393216; /* 75 % of a ConnectX-7 hairpin queue of 512 KiB (SIRCL's relay budget) */
+  t->budget = RELAY_BUDGET_MAX; /* 75 % of a ConnectX-7 hairpin queue of 512 KiB (SIRCL's relay budget) */
   FILE *f = fopen(path, "r");
   if (!f) return reject(err, len, "cannot open %s: %s", path, strerror(errno));
-  char line[1024], cabling[16] = "";
+  char *line = NULL;
+  size_t line_cap = 0;
+  char cabling[16] = "";
   int lineno = 0, rc = 0, port_lanes[2] = {NET_SIRCL_MAX_LANES, NET_SIRCL_MAX_LANES};
-  while (!rc && fgets(line, sizeof line, f)) {
+  while (!rc && getline(&line, &line_cap, f) >= 0) {
     ++lineno;
-    size_t got = strlen(line);
-    if (got == sizeof line - 1 && line[got - 1] != '\n') {
-      /* The buffer is full without a line end: more of this line follows unless the file ends here. */
-      int next = fgetc(f);
-      if (next != EOF) {
-        rc = reject(err, len, "%s:%d: the line is longer than %zu characters", path, lineno, sizeof line - 2);
-        break;
-      }
-    }
     char *hash = strchr(line, '#');
     if (hash) *hash = '\0';
     char *save = NULL, *key = strtok_r(line, BLANK, &save);
@@ -85,6 +94,8 @@ int sircl_core_topology_parse(const char *path, struct sircl_core_topology *t, c
           rc = reject(err, len, "%s:%d: more than %d hosts", path, lineno, MAX_POSITIONS);
         else if (strlen(h) >= FIELD)
           rc = reject(err, len, "%s:%d: a host name is longer than %d characters", path, lineno, FIELD - 1);
+        else if (!host_name(h))
+          rc = reject(err, len, "%s:%d: invalid host name %s", path, lineno, h);
         else
           snprintf(t->host[t->nhosts++], FIELD, "%s", h);
       }
@@ -131,10 +142,13 @@ int sircl_core_topology_parse(const char *path, struct sircl_core_topology *t, c
       int ok = v && *v && !strtok_r(NULL, BLANK, &save);
       for (const char *p = v; ok && *p; ++p) {
         if (*p < '0' || *p > '9') ok = 0;
-        else if ((b = b * 10 + (unsigned)(*p - '0')) > UINT32_MAX) ok = 0;
+        else if ((b = b * 10 + (unsigned)(*p - '0')) > RELAY_BUDGET_MAX) ok = 0;
       }
-      if (!ok || b == 0) rc = reject(err, len, "%s:%d: relay_budget is a positive byte count", path, lineno);
-      else t->budget = (uint32_t)b;
+      if (!ok || b < RELAY_BUDGET_MIN || b > RELAY_BUDGET_MAX)
+        rc = reject(err, len, "%s:%d: relay_budget is a positive byte count in %u..%u",
+                    path, lineno, RELAY_BUDGET_MIN, RELAY_BUDGET_MAX);
+      else
+        t->budget = (uint32_t)b;
     } else if (!strcmp(key, "net-sircl-topology")) {
       if (strtok_r(NULL, BLANK, &save))
         rc = reject(err, len, "%s:%d: unknown words after net-sircl-topology", path, lineno);
@@ -143,6 +157,7 @@ int sircl_core_topology_parse(const char *path, struct sircl_core_topology *t, c
     }
   }
   if (!rc && ferror(f)) rc = reject(err, len, "cannot read %s", path);
+  free(line);
   fclose(f);
   if (rc) return rc;
   if (port_lanes[0] != port_lanes[1])

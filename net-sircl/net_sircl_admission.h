@@ -4,6 +4,7 @@
 static ncclResult_t send_progress(struct comm *, struct req *);
 static ncclResult_t recv_progress(struct comm *, struct req *);
 static ncclResult_t drain(struct comm *);
+static void comm_hang_up(struct comm *);
 
 static struct window *window_for(int d, int position, uint32_t cap) {
   if (!cap) return NULL;
@@ -16,9 +17,40 @@ static struct window *window_for(int d, int position, uint32_t cap) {
     memset(w, 0, sizeof *w);
     w->dev = d, w->position = position, w->cap = cap;
     pthread_mutex_init(&w->lock, NULL);
+  } else if (!w) {
+    WARN("net-sircl: direct window table full (%d entries, MAX_WINDOWS=%d); cannot allocate window for dev %d peer %d",
+         g.nwindows, MAX_WINDOWS, d, position);
   }
   pthread_mutex_unlock(&g.lock);
   return w;
+}
+
+/* Clear any error and abandoned accounting on drained windows (members == NULL)
+ * when a fresh communicator initializes, so one failed communicator cannot
+ * permanently brick subsequent communicators in the same process. */
+static void windows_recover_drained_locked(void) {
+  for (int d = 0; d < g.ndevs; ++d) {
+    struct window *w = &g.relay_windows[d];
+    pthread_mutex_lock(&w->lock);
+    if (w->error != ncclSuccess && !w->members) {
+      w->error = ncclSuccess;
+      __atomic_store_n(&w->inflight, 0, __ATOMIC_RELEASE);
+      w->ack_inflight = 0;
+      w->pending_head = w->pending_tail = NULL;
+    }
+    pthread_mutex_unlock(&w->lock);
+  }
+  for (int i = 0; i < g.nwindows; ++i) {
+    struct window *w = &g.windows[i];
+    pthread_mutex_lock(&w->lock);
+    if (w->error != ncclSuccess && !w->members) {
+      w->error = ncclSuccess;
+      __atomic_store_n(&w->inflight, 0, __ATOMIC_RELEASE);
+      w->ack_inflight = 0;
+      w->pending_head = w->pending_tail = NULL;
+    }
+    pthread_mutex_unlock(&w->lock);
+  }
 }
 
 static void window_join(struct window *w, struct comm *c) {
@@ -151,17 +183,9 @@ static ncclResult_t advance_pending(struct window *w) {
     w->pending_head = q->pending_next;
     if (!w->pending_head) w->pending_tail = NULL;
     q->pending_next = NULL;
-    if (profile_enabled) profile_wait(q->c, q, 0);
+    if (profile_is_enabled()) profile_wait(q->c, q, 0);
   }
   return ncclSuccess;
-}
-
-static ncclResult_t submit_progress(struct comm *c, struct req *q) {
-  if (!c->win || !c->win->relay)
-    return q->is_send ? send_progress(c, q) : recv_progress(c, q);
-  pending_append(c->win, q);
-  if (profile_enabled && q->is_send && c->win->pending_head != q) profile_wait(c, q, 1);
-  return advance_pending(c->win);
 }
 
 /* Post a windowed comm's waiting payload or CTS writes, oldest request first. */
@@ -174,6 +198,16 @@ static ncclResult_t advance(struct comm *c) {
     if (q->is_send ? !q->final_posted : !q->cts_posted) break;
   }
   return ncclSuccess;
+}
+
+static ncclResult_t submit_progress(struct comm *c, struct req *q) {
+  if (!c->win)
+    return q->is_send ? send_progress(c, q) : recv_progress(c, q);
+  if (!c->win->relay)
+    return advance(c);
+  pending_append(c->win, q);
+  if (profile_is_enabled() && q->is_send && c->win->pending_head != q) profile_wait(c, q, 1);
+  return advance_pending(c->win);
 }
 
 /* Caller holds the shared window lock across progress and request retirement. */
@@ -189,11 +223,19 @@ static ncclResult_t poll_cq(struct comm *c) {
      * final CQEs and must retain unconditional polling. */
     ncclResult_t r = ncclSuccess;
     if (!w->relay || m->inflight) r = drain(m);
-    if (r != ncclSuccess) return w->error = r;
+    if (r != ncclSuccess) {
+      if (!m->error) m->error = r;
+      comm_hang_up(m);
+      return w->error = r;
+    }
     /* Reuse completed credit before polling unrelated CQs, granting it to
      * the oldest waiting request rather than preferentially to the CQ owner. */
     r = w->relay ? advance_pending(w) : advance(m);
-    if (r != ncclSuccess) return w->error = r;
+    if (r != ncclSuccess) {
+      if (!m->error) m->error = r;
+      comm_hang_up(m);
+      return w->error = r;
+    }
   }
   /* Rotate CQ visits; relay admission has its own FIFO order. */
   if (w->members && w->members->next) {

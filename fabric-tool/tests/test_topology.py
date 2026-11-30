@@ -72,10 +72,16 @@ def test_host_count_name_length_and_budget_limits_match_the_plugin():
         topology.parse(f"hosts {'a' * 64} b\ncabling path\n")
     with pytest.raises(FabricError, match="longer than 63 bytes"):
         topology.parse(f"hosts {'é' * 32} b\ncabling path\n")          # 32 characters, 64 bytes
-    assert topology.parse("hosts a b\ncabling path\nrelay_budget 0123\n").budget == 123
-    for budget in ("١٢٣", "²", "+5", "1_0", "0x10"):                      # digits to Python, not to the plugin
+    for bad_host in ("bad/host", "bad;host", "$bad", "-lead"):
+        with pytest.raises(FabricError, match="invalid host name"):
+            topology.parse(f"hosts a {bad_host}\ncabling path\n")
+    assert topology.parse("hosts a b\ncabling path\nrelay_budget 065536\n").budget == 65536
+    for budget in ("١٢٣", "²", "+65536", "65_536", "0x10000", "1", "65535", "393217", "999999999999"):
         with pytest.raises(FabricError, match="positive byte count"):
             topology.parse(f"hosts a b\ncabling path\nrelay_budget {budget}\n")
+    # Overwritten invalid port0 line must still be rejected immediately on parse.
+    with pytest.raises(FabricError, match="invalid device identifier"):
+        topology.parse("hosts a b\ncabling path\nport0 bad/name ok\nport0 mlx5_0 mlx5_1\n")
 
 
 def test_layout_name_follows_the_content_not_the_file():
@@ -85,7 +91,7 @@ def test_layout_name_follows_the_content_not_the_file():
     assert topology.parse(RING4, path="/etc/fabric-table/topology").layout_name == ring.layout_name
     spelled = topology.parse("hosts node-0 node-1 node-2 node-3\ncabling explicit\n# the same cables\n"
                              "cable 0.port1 3.port0\ncable 2.port0 3.port1\n"
-                             "cable 1.port0 2.port1\ncable 0.port0 1.port1\nrelay_budget 4096\n")
+                             "cable 1.port0 2.port1\ncable 0.port0 1.port1\nrelay_budget 65536\n")
     assert spelled.layout_name == ring.layout_name
     assert topology.parse(PATH4).layout_name != topology.parse(RING4.replace("node-3", "node-9")).layout_name
     assert topology.parse(RING4 + "port0 mlx5_0 mlx5_2\n").layout_name != ring.layout_name

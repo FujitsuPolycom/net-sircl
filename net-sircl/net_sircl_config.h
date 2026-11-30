@@ -124,7 +124,14 @@ static ncclResult_t route_overrides(void) {
         if (r->relays) {
           if (!cap) goto invalid;
           for (int d = 0; d < g.ndevs; ++d)
-            if (cap < g.relay_windows[d].cap) g.relay_windows[d].cap = (uint32_t)cap;
+            if (cap < g.relay_windows[d].cap) {
+              g.relay_windows[d].cap = (uint32_t)cap;
+              if (g.relay_windows[d].ack_cap) {
+                uint32_t scaled_ack = (uint32_t)(cap / 6u / 128u * 128u);
+                if (scaled_ack < 256u) scaled_ack = 0;
+                if (scaled_ack < g.relay_windows[d].ack_cap) g.relay_windows[d].ack_cap = scaled_ack;
+              }
+            }
         } else r->window = (uint32_t)cap;
       }
     }
@@ -202,6 +209,9 @@ static int routes_from_topology(const char *path) {
 }
 
 /* Test hook: the routes a topology file gives `position`, as "<peer>=<fn>/<fn>:<relays>:<window>;...". */
+#ifdef NET_SIRCL_STANDIN
+__attribute__((visibility("default")))
+#endif
 int net_sircl_topology_routes(const char *path, int position, char *out, size_t len) {
   if (!out || !len) return -1;
   struct sircl_route_plan plan;

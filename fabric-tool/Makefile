@@ -1,6 +1,6 @@
 PYTHON ?= python3
 CC ?= cc
-CFLAGS ?= -O2 -Wall -Wextra
+CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 PREFIX ?= /usr/local
 
 .PHONY: all check install clean
@@ -13,11 +13,12 @@ build/fabric-tool-marker: mesh_marker.c
 check:
 	$(PYTHON) -m pytest tests/ -q -rs
 
-install:
-	install -d $(DESTDIR)$(PREFIX)/lib/fabric-tool/fabric_tool $(DESTDIR)$(PREFIX)/bin
+install: all
+	install -d $(DESTDIR)$(PREFIX)/lib/fabric-tool/fabric_tool $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/libexec/fabric-tool
 	install -m 0644 fabric_tool/*.py $(DESTDIR)$(PREFIX)/lib/fabric-tool/fabric_tool/
 	install -m 0644 mesh_marker.c README.md DESIGN.md HARDWARE-TEST-PLAN.md LICENSE NOTICE VERSION $(DESTDIR)$(PREFIX)/lib/fabric-tool/
 	install -m 0755 fabric-tool $(DESTDIR)$(PREFIX)/bin/fabric-tool
+	install -m 0755 build/fabric-tool-marker $(DESTDIR)$(PREFIX)/libexec/fabric-tool/fabric-tool-marker
 
 clean:
 	rm -rf build

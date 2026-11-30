@@ -22,6 +22,8 @@ class PlanningTests(unittest.TestCase):
         cls.lib.sircl_core_sysfs_guid.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
         cls.lib.sircl_core_sysfs_guid.restype = ctypes.c_uint64
         cls.lib.sircl_core_sysfs_netdev.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+        cls.lib.sircl_core_sysfs_gid_netdev.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint,
+                                                        ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
         cls.lib.sircl_core_topology_parse.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
 
     @classmethod
@@ -46,13 +48,20 @@ class PlanningTests(unittest.TestCase):
 
     def test_guid_and_netdev(self):
         base = self.root / "devices/mlx1"
-        (base / "device/net/eth-test").mkdir(parents=True)
-        (base / "sys_image_guid").write_text("0123:4567:89ab:cdef\n")
+        (base / "device/net/eth-zeta").mkdir(parents=True)
+        (base / "device/net/eth-alpha").mkdir(parents=True)
+        (base / "ports/1/gid_attrs/ndevs").mkdir(parents=True)
+        (base / "ports/1/gid_attrs/ndevs/3").write_text("eth-gid3\n")
+        (base / "sys_image_guid").write_text("0123:4567:89AB:CDEF\n")
         root = str(self.root / "devices").encode()
         self.assertEqual(self.lib.sircl_core_sysfs_guid(root, b"mlx1"), 0x0123456789ABCDEF)
         out = ctypes.create_string_buffer(64)
         self.lib.sircl_core_sysfs_netdev(root, b"mlx1", out, len(out))
-        self.assertEqual(out.value, b"eth-test")
+        self.assertEqual(out.value, b"eth-alpha")
+        self.lib.sircl_core_sysfs_gid_netdev(root, b"mlx1", 1, 3, out, len(out))
+        self.assertEqual(out.value, b"eth-gid3")
+        self.lib.sircl_core_sysfs_gid_netdev(root, b"mlx1", 1, 9, out, len(out))
+        self.assertEqual(out.value, b"eth-alpha")
 
     def test_topology_rejects_cable_capacity_overflow(self):
         f = self.root / "overflow.topo"
@@ -108,9 +117,13 @@ class PlanningTests(unittest.TestCase):
                 ("hosts a b\ncabling path\nrelay_budget 65536 extra\n", "positive byte count"),
                 ("hosts a b\ncabling path\nrelay_budget -65536\n", "positive byte count"),
                 ("hosts a b\ncabling path\nrelay_budget 0x10000\n", "positive byte count"),
+                ("hosts a b\ncabling path\nrelay_budget 1\n", "65536..393216"),
+                ("hosts a b\ncabling path\nrelay_budget 393217\n", "65536..393216"),
                 ("hosts a b\ncabling path\nrelay_budget 99999999999\n", "positive byte count"),
-                ("hosts a b\ncabling path\nnet-sircl-topology 2\n", "unknown words"),
-                ("hosts a b\ncabling path\n# " + "x" * 1100 + "\n", "longer than 1022 characters")):
+                ("hosts a bad/host\ncabling path\n", "invalid host name"),
+                ("hosts a bad;host\ncabling path\n", "invalid host name"),
+                ("hosts a $bad\ncabling path\n", "invalid host name"),
+                ("hosts a b\ncabling path\nnet-sircl-topology 2\n", "unknown words")):
             with self.subTest(text=text[:60]):
                 rc, error = self.parse(text)
                 self.assertEqual(rc, -1, text[:80])
@@ -119,6 +132,7 @@ class PlanningTests(unittest.TestCase):
     def test_topology_accepts_the_documented_forms(self):
         sixty_three = "h" * 63
         many = " ".join(f"h{i}" for i in range(64))
+        many_long = " ".join(f"node-longname-host-{i:02d}" for i in range(64))
         for text in (
                 "hosts a b\ncabling path\n",
                 "hosts a b\ncabling ring\n",                                # a pair: one cable, as path
@@ -132,7 +146,8 @@ class PlanningTests(unittest.TestCase):
                 "hosts a b c\ncabling path\nport0 emu0\nport1 emu0\n",
                 f"hosts a {sixty_three}\ncabling path\n",
                 f"hosts {many}\ncabling ring\n",
-                "hosts a b\ncabling path\n# " + "x" * 1019,                    # a full last line without a line end
+                f"hosts {many_long}\ncabling ring\n",                        # > 1022 byte single line
+                "hosts a b\ncabling path\n# " + "x" * 2048,                  # long trailing comment without newline
         ):
             with self.subTest(text=text[:60]):
                 rc, error = self.parse(text)

@@ -1,8 +1,70 @@
 /* Relay admission uses the complete validated topology, independent of device discovery. */
 #include "net_sircl_plan.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define ROUTE_MODEL_HOSTS 8
+
+struct canon_cable {
+  int a, pa, b, pb;
+};
+
+static int cmp_canon_cable(const void *lhs, const void *rhs) {
+  const struct canon_cable *x = lhs, *y = rhs;
+  if (x->a != y->a) return x->a < y->a ? -1 : 1;
+  if (x->pa != y->pa) return x->pa < y->pa ? -1 : 1;
+  if (x->b != y->b) return x->b < y->b ? -1 : 1;
+  if (x->pb != y->pb) return x->pb < y->pb ? -1 : 1;
+  return 0;
+}
+
+static uint64_t fnv_u32(uint64_t h, uint32_t v) {
+  for (int i = 0; i < 4; ++i)
+    h = (h ^ ((v >> (i * 8)) & 0xffu)) * UINT64_C(1099511628211);
+  return h;
+}
+
+static uint64_t fnv_str(uint64_t h, const char *s) {
+  for (const unsigned char *p = (const unsigned char *)s; ; ++p) {
+    h = (h ^ *p) * UINT64_C(1099511628211);
+    if (!*p) break;
+  }
+  return h;
+}
+
+/* Hash canonical topology semantics (host order, sorted/oriented cables, port functions,
+ * effective relay budget, and wire version) rather than raw struct bytes or padding. */
+static uint64_t canonical_policy_hash(const struct sircl_core_topology *t, uint32_t budget, unsigned wire) {
+  uint64_t h = UINT64_C(14695981039346656037);
+  h = fnv_u32(h, (uint32_t)t->nhosts);
+  for (int i = 0; i < t->nhosts; ++i) h = fnv_str(h, t->host[i]);
+  struct canon_cable cables[2 * MAX_POSITIONS];
+  int nc = t->ncables;
+  if (nc < 0) nc = 0;
+  if (nc > 2 * MAX_POSITIONS) nc = 2 * MAX_POSITIONS;
+  for (int i = 0; i < nc; ++i) {
+    int a = t->cable[i].a, pa = t->cable[i].pa, b = t->cable[i].b, pb = t->cable[i].pb;
+    if (b < a || (b == a && pb < pa)) {
+      int ta = a, tpa = pa;
+      a = b; pa = pb; b = ta; pb = tpa;
+    }
+    cables[i] = (struct canon_cable){a, pa, b, pb};
+  }
+  qsort(cables, (size_t)nc, sizeof cables[0], cmp_canon_cable);
+  h = fnv_u32(h, (uint32_t)nc);
+  for (int i = 0; i < nc; ++i) {
+    h = fnv_u32(h, (uint32_t)cables[i].a);
+    h = fnv_u32(h, (uint32_t)cables[i].pa);
+    h = fnv_u32(h, (uint32_t)cables[i].b);
+    h = fnv_u32(h, (uint32_t)cables[i].pb);
+  }
+  for (int p = 0; p < 2; ++p)
+    for (int l = 0; l < SIRCL_CORE_MAX_LANES; ++l)
+      h = fnv_str(h, t->fn[p][l]);
+  h = fnv_u32(h, budget);
+  h = fnv_u32(h, (uint32_t)wire);
+  return h;
+}
 
 int sircl_route_function(const struct sircl_core_topology *t, const char *name) {
   if (!name || !*name) return -1;
@@ -119,9 +181,6 @@ int sircl_route_plan_load(const char *path, uint32_t budget, unsigned wire,
   t->budget = plan->budget;
   plan->derived = sircl_route_allowances(t, plan->budget, plan->caps);
   sircl_split_allowances(t, plan->derived, plan->caps, plan->acks);
-  plan->policy = UINT64_C(14695981039346656037);
-  for (size_t i = 0; i < sizeof *t; ++i)
-    plan->policy = (plan->policy ^ ((const unsigned char *)t)[i]) * UINT64_C(1099511628211);
-  plan->policy = (plan->policy ^ wire) * UINT64_C(1099511628211);
+  plan->policy = canonical_policy_hash(t, plan->budget, wire);
   return 0;
 }

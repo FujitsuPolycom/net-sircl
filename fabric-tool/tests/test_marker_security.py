@@ -65,7 +65,7 @@ def test_missing_or_changed_digest_blocks_apply_and_selects_reinstall(environmen
 
     def install(target, script, timeout):
         installed.append(target)
-        assert f'sudo -n tee {MARKER.record}' in script
+        assert f'sudo -n install -o root -g root -m 0644 "$work/marker.sha256" {MARKER.record}' in script
         assert all(check in script for check in commands.marker_checks(MARKER, 'install the marker'))
         return ops.Result(0, '', '')
 

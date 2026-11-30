@@ -32,10 +32,13 @@ struct profile_comm {
 static struct {
   pthread_mutex_t lock;
   char *prefix;
-  uint64_t epoch, next_comm, lost;
+  uint64_t epoch, next_comm, lost, flush_seq;
   struct profile_thread *threads;
 } profiler = {.lock = PTHREAD_MUTEX_INITIALIZER};
 static int profile_enabled;
+static inline int profile_is_enabled(void) {
+  return __atomic_load_n(&profile_enabled, __ATOMIC_ACQUIRE);
+}
 
 static uint64_t profile_clock(clockid_t clock) {
   struct timespec ts;
@@ -185,6 +188,10 @@ static void profile_hist_json(FILE *f, const char *name, const struct profile_hi
  * replaces earlier snapshots. No file IO or formatting occurs during progress. */
 static void profile_flush(void) {
   pthread_mutex_lock(&profiler.lock);
+  if (!profiler.prefix) {
+    pthread_mutex_unlock(&profiler.lock);
+    return;
+  }
   char host[256] = "unknown";
   (void)gethostname(host, sizeof host - 1);
   for (char *s = host; *s; s++) if (*s == '/' || *s == '\\') *s = '_';
@@ -192,9 +199,14 @@ static void profile_flush(void) {
     char *path = NULL, *tmp = NULL;
     if (asprintf(&path, "%s.%s.%ld.%" PRIu64 ".%ld.json", profiler.prefix, host,
                  (long)getpid(), profiler.epoch, t->tid) < 0) continue;
-    if (asprintf(&tmp, "%s.tmp", path) < 0) { free(path); continue; }
-    FILE *f = fopen(tmp, "w");
-    if (!f) { WARN("net-sircl: profile output %s: %s", tmp, strerror(errno)); goto next; }
+    if (asprintf(&tmp, "%s.%" PRIu64 ".tmp", path, ++profiler.flush_seq) < 0) { free(path); continue; }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!f) {
+      if (fd >= 0) { close(fd); unlink(tmp); }
+      WARN("net-sircl: profile output %s: %s", tmp, strerror(errno));
+      goto next;
+    }
     fprintf(f, "{\"schema\":1,\"rank\":%d,\"pid\":%ld,\"tid\":%ld,\"host\":",
             g.position, (long)getpid(), t->tid);
     profile_string(f, host);
@@ -223,7 +235,10 @@ static void profile_flush(void) {
     fputs("]}\n", f);
     int failed = ferror(f);
     if (fclose(f)) failed = 1;
-    if (failed || rename(tmp, path)) WARN("net-sircl: cannot finish profile %s", path);
+    if (failed || rename(tmp, path)) {
+      unlink(tmp);
+      WARN("net-sircl: cannot finish profile %s", path);
+    }
 next:
     free(tmp); free(path);
   }
@@ -255,7 +270,8 @@ static void profile_close(struct comm *c) {
   profile_flush();
 }
 static void profile_reset(void) {
-  /* Initialization/finalization occurs while transport global lock is held. */
+  pthread_mutex_lock(&profiler.lock);
+  __atomic_store_n(&profile_enabled, 0, __ATOMIC_RELEASE);
   while (profiler.threads) {
     struct profile_thread *t = profiler.threads;
     profiler.threads = t->next;
@@ -263,13 +279,16 @@ static void profile_reset(void) {
     free(t);
   }
   free(profiler.prefix); profiler.prefix = NULL;
-  profile_enabled = 0;
   profiler.lost = profiler.next_comm = 0;
+  pthread_mutex_unlock(&profiler.lock);
 }
 static void profile_init(void) {
   profile_reset();
+  pthread_mutex_lock(&profiler.lock);
   const char *prefix = getenv("NET_SIRCL_PROFILE");
   if (prefix && *prefix) profiler.prefix = strdup(prefix);
-  profile_enabled = profiler.prefix != NULL;
-  if (profile_enabled) profiler.epoch = profile_clock(CLOCK_REALTIME);
+  int enabled = profiler.prefix != NULL;
+  if (enabled) profiler.epoch = profile_clock(CLOCK_REALTIME);
+  __atomic_store_n(&profile_enabled, enabled, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&profiler.lock);
 }
