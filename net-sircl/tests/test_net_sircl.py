@@ -11,6 +11,7 @@
 import json
 import ctypes
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,8 @@ STANDIN = HERE / "tests" / "standin"
 CORE = next(p for p in (HERE.parent / "transport-core", HERE.parents[1] / "transport-core") if (p / "VERSION").is_file())
 CORE_SOURCES = [str(CORE / "src" / f) for f in ("core.c", "topology.c", "sysfs.c")]
 CORE_SOURCES += [str(HERE / "net_sircl_plan.c")]
-FLAGS = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"]
+BASE_FLAGS = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"]
+FLAGS = [*BASE_FLAGS, *shlex.split(os.environ.get("NET_SIRCL_TEST_EXTRA_CFLAGS", ""))]
 STANDIN_FLAGS = ["-I", str(CORE / "include"), "-DNET_SIRCL_STANDIN", "-I", str(HERE), "-I", str(STANDIN / "fake_verbs"), "-I", str(STANDIN)]
 
 
@@ -39,7 +41,8 @@ class NetSirclTests(unittest.TestCase):
         cc = os.environ.get("CC", "cc")
         subprocess.run([cc, *FLAGS, *STANDIN_FLAGS, str(HERE / "tests" / "layer_test.c"), str(HERE / "net_sircl.c"),
                         str(STANDIN / "shm_verbs.c"), *CORE_SOURCES, "-o", str(cls.layer)], check=True)
-        subprocess.run([cc, *FLAGS, *STANDIN_FLAGS, "-fPIC", "-shared", str(HERE / "net_sircl.c"),
+        # Keep the ctypes-loaded DSO free of sanitizer runtimes when Python itself is not preloaded with ASan.
+        subprocess.run([cc, *BASE_FLAGS, *STANDIN_FLAGS, "-fPIC", "-shared", str(HERE / "net_sircl.c"),
                         str(STANDIN / "shm_verbs.c"), *CORE_SOURCES, "-o", str(cls.emu)], check=True)
         cls.lib = ctypes.CDLL(str(cls.emu))
         cls.lib.net_sircl_topology_routes.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
@@ -247,10 +250,11 @@ class NetSirclTests(unittest.TestCase):
         finally:
             (Path("/dev/shm") / fabric.lstrip("/")).unlink(missing_ok=True)
 
-    def run_layer(self, mode):
+    def run_layer(self, mode, **extra_env):
         fabric = f"/sircl-emu-net-sircl-{os.getpid()}-{mode}"
         env = {k: v for k, v in os.environ.items() if not k.startswith("NET_SIRCL_")}
         env.update(SIRCL_EMU_FABRIC=fabric, NET_SIRCL_TOPOLOGY=str(self.topology), LAYER_QUIET="1")
+        env.update(extra_env)
         try:
             result = subprocess.run([str(self.layer), mode], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     text=True, timeout=180)
@@ -460,7 +464,7 @@ class NetSirclTests(unittest.TestCase):
         # Bounding the complete all-pairs set also bounds EVERY subset of ring,
         # tree and P2P routes and every multiplicity of channels on those routes.
         libpath = Path(self.build.name) / "route_model.so"
-        subprocess.run([os.environ.get("CC", "cc"), *FLAGS, *STANDIN_FLAGS, "-shared", "-fPIC",
+        subprocess.run([os.environ.get("CC", "cc"), *BASE_FLAGS, *STANDIN_FLAGS, "-shared", "-fPIC",
                         str(HERE / "tests" / "route_model.c"), str(HERE / "net_sircl_plan.c"),
                         str(CORE / "src/topology.c"), "-o", str(libpath)], check=True)
         lib = ctypes.CDLL(str(libpath))
@@ -599,15 +603,64 @@ class NetSirclTests(unittest.TestCase):
     def test_plugin_library_exports_the_v12_symbol(self):
         cc = os.environ.get("CC", "cc")
         lib = Path(self.build.name) / "libnccl-net-sircl.so"
-        subprocess.run([cc, *FLAGS, "-fPIC", "-shared", "-I", str(HERE), "-I", str(CORE / "include"), str(HERE / "net_sircl.c"), *CORE_SOURCES, "-o", str(lib),
-                        "-libverbs"], check=True)
+        subprocess.run([cc, *BASE_FLAGS, "-fvisibility=hidden", "-fPIC", "-shared", "-I", str(HERE),
+                        "-I", str(CORE / "include"), str(HERE / "net_sircl.c"), *CORE_SOURCES,
+                        "-Wl,-soname,libnccl-net-sircl.so",
+                        f"-Wl,--version-script={HERE / 'net_sircl.map'}",
+                        "-Wl,-z,relro,-z,now", "-o", str(lib), "-libverbs"], check=True)
         nm = shutil.which("nm")
         if nm is None:
             self.skipTest("nm not installed")
-        symbols = subprocess.run([nm, "-D", "--defined-only", str(lib)], stdout=subprocess.PIPE, text=True,
-                                 check=True).stdout
-        for version in range(7, 13):
-            self.assertIn(f"ncclNetPlugin_v{version}", symbols)
+        output = subprocess.run([nm, "-D", "--defined-only", str(lib)], stdout=subprocess.PIPE, text=True,
+                                check=True).stdout
+        exported = {line.split()[-1] for line in output.splitlines() if line.strip()}
+        expected = {f"ncclNetPlugin_v{v}" for v in range(7, 13)} | {
+            "ncclTunerPlugin_v4", "net_sircl_release", "net_sircl_core_release", "net_sircl_core_source"
+        }
+        self.assertEqual(exported, expected)
+        for hidden in ("net_sircl_stats", "net_sircl_comm_device", "net_sircl_topology_routes"):
+            self.assertNotIn(hidden, exported)
+        readelf = shutil.which("readelf")
+        if readelf is not None:
+            dyn = subprocess.run([readelf, "-d", str(lib)], stdout=subprocess.PIPE, text=True, check=True).stdout
+            self.assertIn("libnccl-net-sircl.so", dyn)
+            self.assertIn("BIND_NOW", dyn)
+            phdrs = subprocess.run([readelf, "-l", str(lib)], stdout=subprocess.PIPE, text=True, check=True).stdout
+            self.assertIn("GNU_RELRO", phdrs)
+
+    def test_non_inline_fallback_transfers_exact(self):
+        # P1-4: when a provider grants max_inline_data=0, control words stage in ctrl_mr and transfers succeed.
+        self.assertIn("7 sizes and 32 pipelined messages exact", self.run_layer("plain", SIRCL_EMU_MAX_INLINE="0"))
+        self.assertIn("2 comms x 8 MiB exact", self.run_layer("windowed", SIRCL_EMU_MAX_INLINE="0"))
+
+    def test_canonical_policy_hash_ignores_cable_order_and_direction(self):
+        # P1-2: equivalent topologies with reordered/reversed cable lines produce the same plan->policy.
+        exe = Path(self.build.name) / "policy_hash_test"
+        src = Path(self.build.name) / "policy_hash_test.c"
+        src.write_text(
+            '#include "net_sircl_plan.h"\n'
+            '#include <assert.h>\n'
+            'int main(int argc, char **argv) {\n'
+            '  assert(argc == 3);\n'
+            '  struct sircl_route_plan a, b;\n'
+            '  char err[256];\n'
+            '  assert(!sircl_route_plan_load(argv[1], 327680, 6, &a, err, sizeof err));\n'
+            '  assert(!sircl_route_plan_load(argv[2], 327680, 6, &b, err, sizeof err));\n'
+            '  assert(a.policy == b.policy);\n'
+            '  return 0;\n'
+            '}\n'
+        )
+        subprocess.run([os.environ.get("CC", "cc"), *FLAGS, "-I", str(HERE), "-I", str(CORE / "include"),
+                        str(src), str(HERE / "net_sircl_plan.c"), str(CORE / "src/topology.c"),
+                        "-o", str(exe)], check=True)
+        t1 = Path(self.build.name) / "p1.topology"
+        t2 = Path(self.build.name) / "p2.topology"
+        t1.write_text("hosts a b c d\ncabling ring\n")
+        t2.write_text("hosts a b c d\ncabling explicit\n"
+                      "cable 3.port0 0.port1\ncable 2.port1 1.port0\n"
+                      "cable 1.port1 0.port0\ncable 2.port0 3.port1\n")
+        res = subprocess.run([str(exe), str(t1), str(t2)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
     def test_exported_abis_call_through_with_exact_layouts(self):
         for version in range(7, 13):

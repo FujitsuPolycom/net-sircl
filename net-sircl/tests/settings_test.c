@@ -83,9 +83,11 @@ static void valid(const char *timeout, const char *retry, int want_timeout, int 
   /* Live communicators share a snapshot; later environment edits cannot alter their QPs. */
   setting("NET_SIRCL_IB_TIMEOUT", "invalid");
   assert(sircl_init(&other, 0, NULL, capture, NULL) == ncclSuccess);
-  assert(ctx == other);
+  assert(ctx && other && ctx != other);
   check_qps(want_timeout, want_retry);
   assert(sircl_finalize(other) == ncclSuccess);
+  assert(sircl_finalize(other) == ncclInvalidArgument); /* duplicate finalize rejected */
+  assert(sircl_finalize(NULL) == ncclInvalidArgument);  /* NULL finalize rejected */
   assert(g.refs == 1);
   assert(sircl_finalize(ctx) == ncclSuccess);
   assert(!g.refs && !g.ndevs);
@@ -299,6 +301,53 @@ int main(void) {
   assert(comm_ready(c, &peer) == ncclRemoteError);
   comm_destroy(c);
   assert(sircl_finalize(ctx) == ncclSuccess);
+
+  /* P0-4: poisoned relay window recovers cleanly on fresh sircl_init once drained;
+   * active comm defers resource teardown until closed. */
+  setting("NET_SIRCL_WINDOWS", NULL);
+  void *ctx_a = NULL, *ctx_b = NULL;
+  assert(sircl_init(&ctx_a, 0, NULL, capture, NULL) == ncclSuccess);
+  struct comm *rc = comm_create(0, 1);
+  assert(rc);
+  meta_fill(rc, &peer);
+  peer.position = 3;
+  assert(comm_ready(rc, &peer) == ncclSuccess);
+  g.relay_windows[0].error = ncclRemoteError;
+  /* Finalizing while comm is open defers teardown until comm_destroy. */
+  assert(sircl_finalize(ctx_a) == ncclSuccess);
+  assert(g.refs == 0 && g.initialized == 1 && g.active_comms == 1);
+  comm_destroy(rc);
+  assert(g.initialized == 0 && g.ndevs == 0 && g.active_comms == 0);
+  /* Fresh init under another active ref recovers drained relay window error. */
+  assert(sircl_init(&ctx_a, 0, NULL, capture, NULL) == ncclSuccess);
+  g.relay_windows[0].error = ncclRemoteError;
+  assert(sircl_init(&ctx_b, 0, NULL, capture, NULL) == ncclSuccess);
+  assert(g.relay_windows[0].error == ncclSuccess);
+  assert(sircl_finalize(ctx_b) == ncclSuccess);
+  assert(sircl_finalize(ctx_a) == ncclSuccess);
+
+  /* P1-1: failed sircl_init must not leak profile_enabled or profiler.prefix. */
+  setting("NET_SIRCL_PROFILE", "/tmp/sircl-should-not-leak");
+  setting("NET_SIRCL_IB_TIMEOUT", "invalid");
+  assert(sircl_init(&ctx, 0, NULL, capture, NULL) == ncclInvalidArgument);
+  assert(!profile_is_enabled() && profiler.prefix == NULL);
+  setting("NET_SIRCL_PROFILE", NULL);
+  setting("NET_SIRCL_IB_TIMEOUT", NULL);
+
+  /* P1-2: sircl_connect validates device bounds and zeroes sendDevComm. */
+  assert(sircl_init(&ctx, 0, NULL, capture, NULL) == ncclSuccess);
+  ncclNetDeviceHandle_v12_t *dev_handle = (ncclNetDeviceHandle_v12_t *)1;
+  assert(sircl_connect(ctx, -1, &old, &old_comm, &dev_handle) == ncclInvalidArgument && dev_handle == NULL);
+  dev_handle = (ncclNetDeviceHandle_v12_t *)1;
+  assert(sircl_connect(ctx, g.ndevs, &old, &old_comm, &dev_handle) == ncclInvalidArgument && dev_handle == NULL);
+  /* P1-8: lowering relay window cap via NET_SIRCL_WINDOWS proportionally lowers ack_cap. */
+  assert(sircl_finalize(ctx) == ncclSuccess);
+  setting("NET_SIRCL_WINDOWS", "3=12288");
+  assert(sircl_init(&ctx, 0, NULL, capture, NULL) == ncclSuccess);
+  assert(g.relay_windows[0].cap <= 12288u);
+  assert(g.relay_windows[0].ack_cap <= g.relay_windows[0].cap / 6u);
+  assert(sircl_finalize(ctx) == ncclSuccess);
+
   setting("NET_SIRCL_WINDOWS", NULL);
   setting("NET_SIRCL_ROUTES", "3=emu1/emu0");
   assert(sircl_init(&ctx, 0, NULL, capture, NULL) == ncclInvalidArgument);

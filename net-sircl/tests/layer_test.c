@@ -352,7 +352,7 @@ static int receiver(int to_child, int from_child) {
     setenv("NET_SIRCL_ROUTES", "5=emu0/emu1", 1);
   }
   if (!strcmp(mode, "directlanes")) setenv("NET_SIRCL_STANDIN_DEVICES", "3", 1);
-  if (!strcmp(mode, "stray")) setenv("NET_SIRCL_CONNECT_TIMEOUT_MS", "1000", 1); /* the silent stray's wait */
+  if (!strcmp(mode, "stray")) setenv("NET_SIRCL_CONNECT_TIMEOUT_MS", "60000", 1); /* silent stray must not HoL-block */
   void *ctx = init();
   char handles[3][H];
   void *listen[3], *comms[3] = {NULL, NULL, NULL};
@@ -391,7 +391,10 @@ static int receiver(int to_child, int from_child) {
     NET.finalize(ctx);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
   }
+  double accept_started = now_s();
   for (int i = 0; i < listens; ++i) comms[i] = accept_one(listen[i]);
+  if (!strcmp(mode, "stray") && now_s() - accept_started > 3.0)
+    die("silent stray head-of-line blocked a legitimate peer");
   if (!strcmp(mode, "plain")) {
     plain_recv(comms[0]);
   } else if (!strcmp(mode, "windowed")) {
@@ -447,6 +450,7 @@ static int receiver(int to_child, int from_child) {
     if (r != ncclRemoteError) die("a receive from a vanished peer did not fail with ncclRemoteError within 5 s");
     printf("net-sircl layer test peerloss: the waiting receive failed with ncclRemoteError %.3f s after the "
            "peer ended\n", took);
+    NET.deregMr(comms[0], mr);
     NET.closeRecv(comms[0]);
     NET.closeListen(listen[0]);
     NET.finalize(ctx);

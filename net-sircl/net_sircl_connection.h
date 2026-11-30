@@ -1,25 +1,35 @@
 /* Private connection lifecycle: nonblocking metadata exchange, QP ownership and retryable teardown. */
+_Static_assert(sizeof(struct net_sircl_handle) <= NCCL_NET_HANDLE_MAXSIZE,
+               "net_sircl_handle exceeds NCCL_NET_HANDLE_MAXSIZE");
+_Static_assert(sizeof(struct net_sircl_meta) == 56, "net_sircl_meta wire size changed");
+
 static int set_nonblocking(int fd) {
   int flags = fcntl(fd, F_GETFL, 0);
   return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-static int send_all(int fd, const void *buf, size_t len) {
-  const char *p = buf;
-  int64_t deadline = now_ms() + 10000;
-  while (len) {
-    ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
-    if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
-      if (now_ms() > deadline) return -1;
-      struct pollfd pf = {fd, POLLOUT, 0};
-      poll(&pf, 1, 100);
-      continue;
-    }
+static void configure_tcp_socket(int fd) {
+  int one = 1;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+#ifdef TCP_KEEPIDLE
+  int idle = 15, intvl = 5, cnt = 3;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#endif
+}
+
+/* Progress a nonblocking send of `len` bytes; 1 when complete, 0 when more is due, -1 on failure. */
+static int send_some(int fd, const void *buf, size_t len, size_t *sent) {
+  while (*sent < len) {
+    ssize_t n = send(fd, (const char *)buf + *sent, len - *sent, MSG_NOSIGNAL);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) return -1;
-    p += n;
-    len -= (size_t)n;
+    *sent += (size_t)n;
   }
-  return 0;
+  return 1;
 }
 
 /* Progress a receive of `len` bytes; 1 when complete, 0 when more is due, -1 on failure or end of stream. */
@@ -77,23 +87,25 @@ static ncclResult_t comm_destroy(struct comm *c) {
     }
     c->cq = NULL;
   }
-  if (profile_enabled) profile_close(c);
+  if (profile_is_enabled()) profile_close(c);
   shared_free(c->ctrl);
   if (c->fd >= 0) close(c->fd);
   free(c);
+  active_comm_leave();
   return ncclSuccess;
 }
 
 static struct comm *comm_create(int d, int is_send) {
   struct comm *c = calloc(1, sizeof *c);
   if (!c) return NULL;
+  active_comm_enter();
   c->dev = d;
   c->is_send = is_send;
   c->fd = -1;
   c->lane = -1;
   struct dev *dv = &g.devs[d];
   c->cq = sircl_core_create_cq(dv->ctx, CQ_DEPTH);
-  c->qp = c->cq ? sircl_core_create_rc_qp(dv->pd, c->cq, SEND_DEPTH, 16) : NULL;
+  c->qp = c->cq ? sircl_core_create_rc_qp_ex(dv->pd, c->cq, SEND_DEPTH, 16, &c->max_inline) : NULL;
   c->ctrl = shared_alloc(sizeof *c->ctrl);
   c->ctrl_mr = c->ctrl ? sircl_core_reg_mr(dv->pd, c->ctrl, sizeof *c->ctrl,
                                     IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE) : NULL;
@@ -147,9 +159,14 @@ static ncclResult_t route_check(struct comm *c, const struct net_sircl_meta *r) 
       char ip[INET_ADDRSTRLEN];
       inet_ntop(AF_INET, &sa.sin_addr, ip, sizeof ip);
       WARN("net-sircl: no route from %s (%s) to %s, the peer at position %d: a peer beyond a cable needs a relay "
-           "table on the hosts between (README, Peers beyond a cable)", dv->name, dv->netdev, ip, r->position);
+           "table on the hosts between (README, More Sparks: rings, sections and chains)",
+           dv->name, dv->netdev, ip, r->position);
       result = ncclSystemError;
     }
+  } else {
+    int err = errno;
+    WARN("net-sircl: SO_BINDTODEVICE(%s) for route check on %s failed: %s", dv->netdev, dv->name, strerror(err));
+    if (err == ENODEV) result = ncclSystemError;
   }
   close(fd);
   return result;
@@ -234,8 +251,7 @@ static int accept_dev(int position, int lane, int listen_dev) {
 /* -- listen / connect / accept -- */
 static ncclResult_t sircl_listen(void *ctx, int d, void *handle, void **listenComm) {
   (void)ctx;
-  if (d < 0 || d >= g.ndevs) return ncclInvalidArgument;
-  struct net_sircl_handle *h = handle;
+  if (!handle || !listenComm || d < 0 || d >= g.ndevs) return ncclInvalidArgument;
   memset(handle, 0, NCCL_NET_HANDLE_MAXSIZE);
   int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return ncclSystemError;
@@ -256,19 +272,23 @@ static ncclResult_t sircl_listen(void *ctx, int d, void *handle, void **listenCo
     close(fd);
     return ncclSystemError;
   }
-  h->magic = NET_SIRCL_MAGIC;
-  h->version = NET_SIRCL_VERSION;
-  h->port = sa.sin_port;
-  h->addr = g.oob_addr;
-  h->position = g.position;
-  h->pending = 0;
+  struct net_sircl_handle h;
+  memset(&h, 0, sizeof h);
+  h.magic = NET_SIRCL_MAGIC;
+  h.version = NET_SIRCL_VERSION;
+  h.port = sa.sin_port;
+  h.addr = g.oob_addr;
+  h.position = g.position;
+  h.pending = 0;
   struct listen_comm *l = calloc(1, sizeof *l);
   if (!l) {
     close(fd);
     return ncclSystemError;
   }
+  active_comm_enter();
   l->fd = fd;
   l->dev = d;
+  memcpy(handle, &h, sizeof h);
   *listenComm = l;
   return ncclSuccess;
 }
@@ -280,8 +300,9 @@ static void pending_drop(struct pending *p) {
   free(p);
 }
 
-static ncclResult_t connect_fail(struct net_sircl_handle *h, struct pending *p, ncclResult_t r) {
+static ncclResult_t connect_fail(void *raw_handle, struct net_sircl_handle *h, struct pending *p, ncclResult_t r) {
   h->pending = 0;
+  memcpy(raw_handle, h, sizeof *h);
   pending_drop(p);
   return r;
 }
@@ -289,47 +310,51 @@ static ncclResult_t connect_fail(struct net_sircl_handle *h, struct pending *p, 
 static ncclResult_t sircl_connect(void *ctx, int d, void *handle, void **sendComm,
                                   ncclNetDeviceHandle_v12_t **sendDevComm) {
   (void)ctx;
-  (void)sendDevComm;
+  if (sendDevComm) *sendDevComm = NULL;
+  if (!sendComm) return ncclInvalidArgument;
   *sendComm = NULL;
-  struct net_sircl_handle *h = handle;
-  if (h->magic != NET_SIRCL_MAGIC || h->version != NET_SIRCL_VERSION) {
-    WARN("net-sircl: handle magic %08x version %u", h->magic, h->version);
+  if (!handle || d < 0 || d >= g.ndevs) return ncclInvalidArgument;
+  struct net_sircl_handle h;
+  memcpy(&h, handle, sizeof h);
+  if (h.magic != NET_SIRCL_MAGIC || h.version != NET_SIRCL_VERSION) {
+    WARN("net-sircl: handle magic %08x version %u", h.magic, h.version);
     return ncclInvalidArgument;
   }
-  if (!route_of(h->position)) {
-    WARN("net-sircl: NET_SIRCL_TOPOLOGY gives position %d no route to position %d", g.position, h->position);
+  if (!route_of(h.position)) {
+    WARN("net-sircl: NET_SIRCL_TOPOLOGY gives position %d no route to position %d", g.position, h.position);
     return ncclInvalidArgument;
   }
-  struct pending *p = (struct pending *)(uintptr_t)h->pending;
+  struct pending *p = (struct pending *)(uintptr_t)h.pending;
   if (!p) {
     p = calloc(1, sizeof *p);
     if (!p) return ncclSystemError;
+    p->fd = -1;
     p->deadline_ms = now_ms() + g.connect_timeout_ms;
     int lane = -1;
-    p->dev = connect_dev(h->position, d, &lane);
+    p->dev = connect_dev(h.position, d, &lane);
     p->fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (p->fd < 0 || set_nonblocking(p->fd)) return connect_fail(h, p, ncclSystemError);
-    int one = 1;
-    setsockopt(p->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    if (p->fd < 0 || set_nonblocking(p->fd)) return connect_fail(handle, &h, p, ncclSystemError);
+    configure_tcp_socket(p->fd);
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
-    sa.sin_port = h->port;
-    sa.sin_addr.s_addr = h->addr;
+    sa.sin_port = h.port;
+    sa.sin_addr.s_addr = h.addr;
     if (connect(p->fd, (struct sockaddr *)&sa, sizeof sa) && errno != EINPROGRESS) {
       WARN("net-sircl: connecting to the listener: %s", strerror(errno));
-      return connect_fail(h, p, ncclSystemError);
+      return connect_fail(handle, &h, p, ncclSystemError);
     }
     p->c = comm_create(p->dev, 1);
-    if (!p->c) return connect_fail(h, p, ncclSystemError);
+    if (!p->c) return connect_fail(handle, &h, p, ncclSystemError);
     p->c->lane = lane;
     p->state = P_CONNECTING;
-    h->pending = (uint64_t)(uintptr_t)p;
+    h.pending = (uint64_t)(uintptr_t)p;
+    memcpy(handle, &h, sizeof h);
   }
   if (now_ms() > p->deadline_ms) {
-    WARN("net-sircl: connecting to position %d timed out after %d ms (NET_SIRCL_CONNECT_TIMEOUT_MS)", h->position,
+    WARN("net-sircl: connecting to position %d timed out after %d ms (NET_SIRCL_CONNECT_TIMEOUT_MS)", h.position,
          g.connect_timeout_ms);
-    return connect_fail(h, p, ncclSystemError);
+    return connect_fail(handle, &h, p, ncclSystemError);
   }
   if (p->state == P_CONNECTING) {
     struct pollfd pf = {p->fd, POLLOUT, 0};
@@ -339,103 +364,158 @@ static ncclResult_t sircl_connect(void *ctx, int d, void *handle, void **sendCom
     getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &err, &len);
     if (err) {
       WARN("net-sircl: connecting to the listener: %s", strerror(err));
-      return connect_fail(h, p, ncclSystemError);
+      return connect_fail(handle, &h, p, ncclSystemError);
     }
     meta_fill(p->c, &p->mine);
-    if (send_all(p->fd, &p->mine, sizeof p->mine)) return connect_fail(h, p, ncclSystemError);
+    p->sent = 0;
+    p->state = P_SEND_META;
+  }
+  if (p->state == P_SEND_META) {
+    int r = send_some(p->fd, &p->mine, sizeof p->mine, &p->sent);
+    if (r < 0) return connect_fail(handle, &h, p, ncclSystemError);
+    if (r == 0) return ncclSuccess;
     p->state = P_WAIT_META;
   }
   if (p->state == P_WAIT_META) {
     int r = recv_some(p->fd, &p->theirs, sizeof p->theirs, &p->got);
-    if (r < 0) return connect_fail(h, p, ncclRemoteError);
+    if (r < 0) return connect_fail(handle, &h, p, ncclRemoteError);
     if (r == 0) return ncclSuccess;
     ncclResult_t rr = comm_ready(p->c, &p->theirs);
-    if (rr != ncclSuccess) return connect_fail(h, p, rr);
+    if (rr != ncclSuccess) return connect_fail(handle, &h, p, rr);
     /* Ready: this queue pair is at RTS, so the acceptor may let its side write (as NCCL's IB transport
      * finishes its connect). */
-    uint8_t ready = 1;
-    if (send_all(p->fd, &ready, 1)) return connect_fail(h, p, ncclSystemError);
+    p->ready = 1;
+    p->ready_sent = 0;
+    p->state = P_SEND_READY;
+  }
+  if (p->state == P_SEND_READY) {
+    int r = send_some(p->fd, &p->ready, 1, &p->ready_sent);
+    if (r < 0) return connect_fail(handle, &h, p, ncclSystemError);
+    if (r == 0) return ncclSuccess;
     p->c->fd = p->fd;
     p->fd = -1;
     *sendComm = p->c;
     INFO("net-sircl: send comm on %s (lane %d) to position %d, window %u", g.devs[p->c->dev].name, p->c->lane,
          p->c->peer_position, p->c->win ? p->c->win->cap : 0u);
     p->c = NULL;
-    h->pending = 0;
+    h.pending = 0;
+    memcpy(handle, &h, sizeof h);
     free(p);
   }
   return ncclSuccess;
 }
 
-static ncclResult_t accept_fail(struct listen_comm *l, ncclResult_t r) {
-  pending_drop(l->accepting);
-  l->accepting = NULL;
+static struct pending *accept_take_slot(struct listen_comm *l, int index) {
+  struct pending *p = l->accepting[index];
+  for (int j = index + 1; j < l->naccepting; ++j)
+    l->accepting[j - 1] = l->accepting[j];
+  l->accepting[--l->naccepting] = NULL;
+  return p;
+}
+
+static ncclResult_t accept_fail_slot(struct listen_comm *l, int index, ncclResult_t r) {
+  pending_drop(accept_take_slot(l, index));
   return r;
 }
 
 /* A connection that never identifies itself as a net-sircl peer (a port scan, a health probe, a
  * connector that ended before its metadata) is dropped and the listener keeps accepting. Only a peer
  * that sent valid metadata can fail the accept; a connector that gave up reports its own error. */
-static ncclResult_t accept_drop(struct listen_comm *l, const char *why) {
+static void accept_drop_slot(struct listen_comm *l, int index, const char *why) {
   WARN("net-sircl: dropped a connection to the listener of %s: %s", g.devs[l->dev].name, why);
-  pending_drop(l->accepting);
-  l->accepting = NULL;
-  return ncclSuccess;
+  pending_drop(accept_take_slot(l, index));
 }
 
 static ncclResult_t sircl_accept(void *listenComm, void **recvComm, ncclNetDeviceHandle_v12_t **recvDevComm) {
-  (void)recvDevComm;
+  if (recvDevComm) *recvDevComm = NULL;
+  if (!recvComm) return ncclInvalidArgument;
   *recvComm = NULL;
+  if (!listenComm) return ncclInvalidArgument;
   struct listen_comm *l = listenComm;
-  struct pending *p = l->accepting;
-  if (!p) {
+  /* Drain incoming TCP connections into the bounded pending pool so one silent probe cannot
+   * head-of-line block legitimate peers waiting in the listen backlog. */
+  while (l->naccepting < LISTEN_PENDING_MAX) {
     int fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
     if (fd < 0) {
-      /* The connection ended while it was queued: not this listener's failure. */
-      return (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED || errno == EINTR) ? ncclSuccess
-                                                                                                    : ncclSystemError;
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED || errno == EINTR) break;
+      if (l->naccepting == 0) return ncclSystemError;
+      break;
     }
-    p = calloc(1, sizeof *p);
+    if (set_nonblocking(fd) < 0) {
+      WARN("net-sircl: setting accepted socket nonblocking on %s failed: %s", g.devs[l->dev].name, strerror(errno));
+      close(fd);
+      continue;
+    }
+    configure_tcp_socket(fd);
+    struct pending *p = calloc(1, sizeof *p);
     if (!p) {
       close(fd);
-      return ncclSystemError;
+      if (l->naccepting == 0) return ncclSystemError;
+      break;
     }
     p->fd = fd;
-    set_nonblocking(fd);
     p->state = P_WAIT_META;
-    p->deadline_ms = now_ms() + g.connect_timeout_ms;
-    l->accepting = p;
+    /* Short deadline for unidentified sockets so stray probes clear promptly; once valid
+     * net-sircl metadata arrives the full connect_timeout_ms applies. */
+    int64_t meta_timeout = g.connect_timeout_ms < 5000 ? g.connect_timeout_ms : 5000;
+    p->deadline_ms = now_ms() + meta_timeout;
+    l->accepting[l->naccepting++] = p;
   }
-  if (now_ms() > p->deadline_ms) {
-    if (p->state == P_WAIT_META) return accept_drop(l, "no metadata before the connect deadline");
-    WARN("net-sircl: accepting a connection timed out after %d ms (NET_SIRCL_CONNECT_TIMEOUT_MS)",
-         g.connect_timeout_ms);
-    return accept_fail(l, ncclSystemError);
+  int64_t now = now_ms();
+  int i = 0;
+  while (i < l->naccepting) {
+    struct pending *p = l->accepting[i];
+    if (now > p->deadline_ms) {
+      if (p->state == P_WAIT_META) {
+        accept_drop_slot(l, i, "no metadata before the connect deadline");
+        continue;
+      }
+      WARN("net-sircl: accepting a connection timed out after %d ms (NET_SIRCL_CONNECT_TIMEOUT_MS)",
+           g.connect_timeout_ms);
+      return accept_fail_slot(l, i, ncclSystemError);
+    }
+    if (p->state == P_WAIT_META) {
+      int r = recv_some(p->fd, &p->theirs, sizeof p->theirs, &p->got);
+      if (r < 0) {
+        accept_drop_slot(l, i, "closed before sending its metadata");
+        continue;
+      }
+      if (r == 0) { ++i; continue; }
+      /* Checked before any queue pair is created for it. */
+      if (p->theirs.magic != NET_SIRCL_MAGIC) {
+        accept_drop_slot(l, i, "not a net-sircl peer");
+        continue;
+      }
+      p->c = comm_create(accept_dev(p->theirs.position, p->theirs.lane, l->dev), 0);
+      if (!p->c) return accept_fail_slot(l, i, ncclSystemError);
+      p->c->lane = p->theirs.lane;
+      meta_fill(p->c, &p->mine);
+      p->sent = 0;
+      p->deadline_ms = now + g.connect_timeout_ms;
+      ncclResult_t rr = comm_ready(p->c, &p->theirs);
+      if (rr != ncclSuccess) return accept_fail_slot(l, i, rr);
+      p->state = P_SEND_META;
+    }
+    if (p->state == P_SEND_META) {
+      int r = send_some(p->fd, &p->mine, sizeof p->mine, &p->sent);
+      if (r < 0) return accept_fail_slot(l, i, ncclSystemError);
+      if (r == 0) { ++i; continue; }
+      p->state = P_WAIT_READY;
+    }
+    if (p->state == P_WAIT_READY) {
+      int r = recv_some(p->fd, &p->ready, 1, &p->ready_got);
+      if (r < 0) return accept_fail_slot(l, i, ncclRemoteError);
+      if (r == 0) { ++i; continue; }
+      accept_take_slot(l, i);
+      p->c->fd = p->fd;
+      p->fd = -1;
+      *recvComm = p->c;
+      p->c = NULL;
+      free(p);
+      return ncclSuccess;
+    }
+    ++i;
   }
-  if (p->state == P_WAIT_META) {
-    int r = recv_some(p->fd, &p->theirs, sizeof p->theirs, &p->got);
-    if (r < 0) return accept_drop(l, "closed before sending its metadata");
-    if (r == 0) return ncclSuccess;
-    /* Checked before any queue pair is created for it. */
-    if (p->theirs.magic != NET_SIRCL_MAGIC) return accept_drop(l, "not a net-sircl peer");
-    p->c = comm_create(accept_dev(p->theirs.position, p->theirs.lane, l->dev), 0);
-    if (!p->c) return accept_fail(l, ncclSystemError);
-    p->c->lane = p->theirs.lane;
-    meta_fill(p->c, &p->mine);
-    if (send_all(p->fd, &p->mine, sizeof p->mine)) return accept_fail(l, ncclSystemError);
-    ncclResult_t rr = comm_ready(p->c, &p->theirs);
-    if (rr != ncclSuccess) return accept_fail(l, rr);
-    p->state = P_WAIT_READY;
-  }
-  int r = recv_some(p->fd, &p->ready, 1, &p->ready_got);
-  if (r < 0) return accept_fail(l, ncclRemoteError);
-  if (r == 0) return ncclSuccess;
-  p->c->fd = p->fd;
-  p->fd = -1;
-  *recvComm = p->c;
-  p->c = NULL;
-  l->accepting = NULL;
-  free(p);
   return ncclSuccess;
 }
 

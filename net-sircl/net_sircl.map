@@ -1,0 +1,15 @@
+{
+  global:
+    ncclNetPlugin_v7;
+    ncclNetPlugin_v8;
+    ncclNetPlugin_v9;
+    ncclNetPlugin_v10;
+    ncclNetPlugin_v11;
+    ncclNetPlugin_v12;
+    ncclTunerPlugin_v4;
+    net_sircl_release;
+    net_sircl_core_release;
+    net_sircl_core_source;
+  local:
+    *;
+};

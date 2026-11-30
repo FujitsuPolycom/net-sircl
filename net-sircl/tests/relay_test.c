@@ -120,7 +120,9 @@ int main(int argc, char **argv) {
   void *pipeline_mr = NULL, *pipeline_request = NULL;
   assert(sircl_reg_mr(pipeline, payload, 1u << 20, NCCL_PTR_HOST, &pipeline_mr) == ncclSuccess);
   struct mr *pm = pipeline_mr;
-  pipeline->ctrl->cts[0] = (struct net_sircl_cts){.addr = nic_addr(pm, payload), .rkey = pm->ib->rkey,
+  uint64_t paddr = 0;
+  assert(nic_addr_checked(pm, payload, 1u << 20, &paddr));
+  pipeline->ctrl->cts[0] = (struct net_sircl_cts){.addr = paddr, .rkey = pm->ib->rkey,
                                                .size = 1u << 20, .tag = 9};
   pipeline->ctrl->cts_seq[0] = 1;
   hold = 1;
@@ -185,7 +187,9 @@ int main(int argc, char **argv) {
   void *mr = NULL;
   assert(sircl_reg_mr(c, input, sizeof input, NCCL_PTR_HOST, &mr) == ncclSuccess);
   struct mr *m = mr;
-  c->ctrl->cts[0] = (struct net_sircl_cts){.addr = nic_addr(m, input), .rkey = m->ib->rkey,
+  uint64_t iaddr = 0;
+  assert(nic_addr_checked(m, input, sizeof input, &iaddr));
+  c->ctrl->cts[0] = (struct net_sircl_cts){.addr = iaddr, .rkey = m->ib->rkey,
                                        .size = sizeof input, .tag = 7};
   c->ctrl->cts_seq[0] = 1;
   hold = 1;
