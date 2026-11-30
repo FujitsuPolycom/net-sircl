@@ -34,19 +34,24 @@ class ReleaseTests(unittest.TestCase):
                     subprocess.run([sys.executable, str(ROOT / "transport-core/tools/package.py"),
                                     "--output", str(path)], check=True)
             self.assertEqual(archives[0].read_bytes(), archives[1].read_bytes())
+            version = (ROOT / "net-sircl/VERSION").read_text().strip()
+            prefix = f"net-sircl-{version}/"
             with tarfile.open(archives[0]) as archive:
                 members = archive.getmembers()
-                names = {m.name for m in members}
+                raw_names = {m.name for m in members}
+                self.assertEqual(len(raw_names), len(members))
+                for member in members:
+                    self.assertTrue(member.name.startswith(prefix), f"missing versioned root dir: {member.name}")
+                names = {m.name[len(prefix):] for m in members}
                 tracked = set(filter(None, subprocess.check_output(
                     ["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")))
                 self.assertEqual(names, tracked)
-                self.assertEqual(len(names), len(members))
                 for required in ("README.md", "LICENSE", "NOTICE", "Makefile", "SOURCE.json",
                                  "examples/pair.topology", "examples/ring4-two-hca.topology",
                                  ".github/workflows/ci.yml",
                                  "net-sircl/nccl/LICENSE.txt", "docs/transport-core.md",
                                  "RELEASE_NOTES-0.1.1.md", "RELEASE_NOTES-0.1.2.md", "RELEASE_NOTES-0.1.3.md",
-                                 "net-sircl/ROUTE-ALLOWANCE.md",
+                                 "net-sircl/ROUTE-ALLOWANCE.md", "net-sircl/net_sircl.map",
                                  "net-sircl/net_sircl_tuner.h", "net-sircl/nccl/tuner_v4.h",
                                  "examples/torch_teardown.py", "scripts/check_teardown.py",
                                  "scripts/check_channels.py", "scripts/check_compat.py",
@@ -57,11 +62,15 @@ class ReleaseTests(unittest.TestCase):
                                  "fabric-tool/mesh_marker.c", "fabric-tool/fabric_tool/cli.py",
                                  "fabric-tool/fabric-tool", "fabric-tool/tests/test_plan.py"):
                     self.assertIn(required, names)
+                modes = {m.name[len(prefix):]: m.mode for m in members}
+                self.assertEqual(modes["fabric-tool/fabric-tool"], 0o755)
+                self.assertEqual(modes["README.md"], 0o644)
                 for member in members:
+                    rel = member.name[len(prefix):]
                     self.assertTrue(member.isfile())
                     self.assertNotIn("..", Path(member.name).parts)
-                    self.assertFalse(set(Path(member.name).parts) & {".git", "build", ".core-build", "dist", "test-results"})
-                    self.assertEqual(archive.extractfile(member).read(), (ROOT / member.name).read_bytes())
+                    self.assertFalse(set(Path(rel).parts) & {".git", "build", ".core-build", "dist", "test-results"})
+                    self.assertEqual(archive.extractfile(member).read(), (ROOT / rel).read_bytes())
                     self.assertEqual(member.mtime, 0)
 
     def test_version_strings_agree(self):
@@ -82,7 +91,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(f"Version **{fabric}**", (ROOT / "fabric-tool/README.md").read_text())
         self.assertIn(f"Version {core}, ABI", (ROOT / "transport-core/README.md").read_text())
         self.assertTrue((ROOT / f"RELEASE_NOTES-{plugin}.md").is_file())
-        self.assertIn(f"dist/net-sircl-{plugin}.tar.gz", (ROOT / ".github/workflows/ci.yml").read_text())
+        ci_text = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn('VERSION="$(cat net-sircl/VERSION)"', ci_text)
+        self.assertIn('dist/net-sircl-${VERSION}.tar.gz', ci_text)
 
     def test_release_identity_is_built_in(self):
         subprocess.run(["make", "-C", str(ROOT / "net-sircl"), "emu"], check=True)
