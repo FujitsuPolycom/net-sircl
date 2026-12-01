@@ -9,12 +9,14 @@ it with no code changes, and NCCL keeps its own collective algorithms and
 CUDA-graph support.
 
 Version **0.1.3**, wire version **6** (every host in a job must use the same
-wire version and the same build). Status: **research-only**. 0.1.3 is
-CPU-tested only: it has not run on DGX Sparks, and the recorded results below
-were obtained with earlier builds ([release notes](RELEASE_NOTES-0.1.3.md)).
-The [qualification table](docs/qualification.md)
-identifies the exact source revisions and conditions of recorded DGX Spark
-results; modified source builds require separate hardware qualification.
+wire version and the same build). Status: **research-only**. Release 0.1.3
+(`fe6634c`) is qualified on a 4-Spark GB10 ring with stock PyTorch 2.14.1 and
+NCCL 2.30.7 ([release notes](RELEASE_NOTES-0.1.3.md)); 8-Spark rings, 4-Spark
+paths, single-function-per-port layouts, mutating boot/recovery operations and
+the broader framework rows below were obtained with earlier builds or are
+CPU-tested only. The [qualification table](docs/qualification.md) identifies
+the exact source revisions and conditions of recorded DGX Spark results;
+modified source builds require separate hardware qualification.
 
 ## What it does
 
@@ -102,24 +104,28 @@ or list forms, set `NET_SIRCL_OOB_ADDR` to this host's IPv4 address instead.
 Relay tables are verified read-only by fabric-tool. Restoring them at boot and
 after a link reset was checked on hardware once, on a four-host path with an
 earlier fabric-tool revision; the [qualification table](docs/qualification.md)
-gives the conditions, and nothing wider is qualified. A ring of four ran
-nccl-tests with the 0.1.0 transport ([0.1.0 notes](docs/release-0.1.0.md)) and
-has not been rerun since; later builds cover it on CPU only. Layouts not listed
-in [Verified with](#verified-with) are otherwise untested on hardware. See
+gives the conditions, and nothing wider is qualified. Release 0.1.3 (`fe6634c`)
+qualified a ring of four DGX Sparks with PyTorch 2.14.1 / NCCL 2.30.7
+([0.1.3 release notes](RELEASE_NOTES-0.1.3.md)); single-function-per-port
+layouts remain CPU-tested only. Layouts not listed in
+[Verified with](#verified-with) are otherwise untested on hardware. See
 [configuration](docs/configuration.md).
 
 ## Verified with
 
-Single runs on one eight-Spark ring (GB10, ConnectX-7 RoCE at 200 Gb/s, one
-GPU and rank per host, `NCCL_MAX_NCHANNELS=8`). A pass means correct results,
-unchanged RDMA/Ethernet error counters and every rank exiting on its own; it is
-not a throughput benchmark or a serving qualification. The nccl-tests and
-PyTorch eager/graph rows used the 0.1.2 library and the other rows the 0.1.1
-library. Both share wire version 6 with this release, but none of the rows ran
-0.1.3. Every row is **research-only**.
+Single runs on directly cabled DGX Sparks (GB10, ConnectX-7 RoCE at 200 Gb/s,
+one GPU and rank per host). A pass means correct results, unchanged RDMA/Ethernet
+error counters and every rank exiting on its own; it is not a throughput
+benchmark or a serving qualification. The first row ran **0.1.3** (`fe6634c`)
+on a four-Spark ring; the `nccl-tests` and PyTorch 2.13.0 rows used the 0.1.2
+library, and the remaining rows used the 0.1.1 library (on an eight-Spark ring
+with `NCCL_MAX_NCHANNELS=8`). All three share wire version 6, but earlier rows
+do not qualify 0.1.3 on those frameworks or layouts. Every row is
+**research-only**.
 
 | Framework | Version | NCCL | Sparks |
 |---|---|---|---|
+| PyTorch eager collectives, multi-collective CUDA graphs, P2P & multi-comm stress (`0.1.3`) | 2.14.1+cu132 | 2.30.7 | 4 (ring) |
 | nccl-tests (all-reduce, all-gather, reduce-scatter, broadcast) | 2.21.1 | 2.32.3 | 2, 4, 8 |
 | PyTorch eager and CUDA-graph all-reduce, with teardown | 2.13.0+cu130 | 2.32.3 | 4 |
 | PyTorch DDP, FSDP2 | 2.14.0a0 (NGC PyTorch 26.09) | 2.31.2 | 2, 4, 6, 8 |
@@ -134,10 +140,11 @@ library. Both share wire version 6 with this release, but none of the rows ran
 | NVIDIA ModelOpt FP8 calibration | 0.46.0 | 2.31.2 | 2, 4 |
 | sparkrun (vLLM recipe) | 0.3.10 | 2.31.2; 2.32.3 | 2, 4 |
 
-2 is a direct pair and 8 the full ring. 4 is an open-ended chain (path
-topology, no last-to-first cable): the last rank reaches the first through
-relays on the two middle Sparks. 6 is ranks on positions 0-5 of the
-ring-of-eight topology.
+`4 (ring)` is a closed four-Spark ring where opposite hosts communicate via
+1-hop hardware relays. 2 is a direct pair and 8 the full ring. 4 is an
+open-ended chain (path topology, no last-to-first cable): the last rank reaches
+the first through relays on the two middle Sparks. 6 is ranks on positions 0-5
+of the ring-of-eight topology.
 
 ## Performance
 
