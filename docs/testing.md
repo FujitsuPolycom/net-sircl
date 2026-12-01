@@ -89,16 +89,23 @@ exact checks; use `--timeout 900`. This backend is not required on CPU CI.
 
 ## CI
 
-The GitHub Actions job runs on `ubuntu-24.04` and `ubuntu-24.04-arm`:
+The GitHub Actions workflow runs two jobs:
 
-1. Install build-essential, Python 3, pytest and libibverbs-dev.
-2. Run `make -j2 all emu` and `make check check-release`.
-3. Run `make check-e2e-if-available`; public CPU runners normally report an
-   explicit prerequisite skip rather than running NCCL.
-4. Build the source archive, extract it, build all components and emulation,
-   and rerun `make check`. Only the Git-index archive test skips there.
-5. Stage `make install` and run the installed fabric-tool on the path-of-four
-   example as an offline JSON plan.
+1. `native` on `ubuntu-24.04` and `ubuntu-24.04-arm`:
+   - Install build-essential, Python 3, pytest and libibverbs-dev.
+   - Run `make -j2 all emu` and `make check check-release`.
+   - Run `make check-e2e-if-available`; public CPU runners normally report an
+     explicit prerequisite skip rather than running NCCL.
+   - Build the source archive, extract it (verifying the versioned root
+     directory `net-sircl-0.1.3/` and executable `fabric-tool/fabric-tool`),
+     scan it for private data, build all components and emulation, and rerun
+     `make check`. Only the Git-index archive test skips there.
+   - Stage `make install` (verifying `libexec/fabric-tool/fabric-tool-marker`)
+     and run the installed `fabric-tool` on the path-of-four example as an
+     offline JSON plan.
+2. `sanitizers` (`ASan + UBSan`) on `ubuntu-24.04`:
+   - Run `transport-core` and `net-sircl` checks and build `fabric-tool-marker`
+     with `-fsanitize=address,undefined -fno-omit-frame-pointer`.
 
 CI does not access Sparks, run physical relay tests, install a boot unit on a
 host or establish performance. See the [hardware procedure](../fabric-tool/HARDWARE-TEST-PLAN.md).
@@ -113,8 +120,10 @@ python3 scripts/check_release_safety.py --tree EXTRACTED_DIRECTORY
 ```
 
 The archive is `dist/net-sircl-0.1.3.tar.gz`, built from `git ls-files` in
-this repository, using current tracked-file bytes and fixed timestamps,
-ownership and modes. Stage added or deleted files before packaging; a release
+this repository under a versioned root directory (`net-sircl-0.1.3/`), using
+current tracked-file bytes, fixed timestamps and ownership, and normalized
+modes (`0755` for tracked executables such as `fabric-tool/fabric-tool`, `0644`
+for regular files). Stage added or deleted files before packaging; a release
 should be built from a clean commit. Untracked files cannot ship. A tracked
 generated/private path, missing file or symlink makes packaging fail. Extraction
 needs no Git checkout to build or test; repackaging requires a checkout.

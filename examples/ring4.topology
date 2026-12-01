@@ -1,4 +1,4 @@
 # Replace names. Port 0 -> next host's port 1, including last -> first.
-# Status: ran nccl-tests with the 0.1.0 transport; later builds are CPU-tested only on this layout.
+# Status: qualified on 4-Spark GB10 ring at 0.1.3 (fe6634c) with PyTorch 2.14.1 / NCCL 2.30.7 (see docs/qualification.md).
 hosts node-0 node-1 node-2 node-3
 cabling ring
